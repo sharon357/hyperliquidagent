@@ -643,6 +643,63 @@ def test_api_auth_and_methods(service):
         assert client.get(path).status_code in (401, 404), path
 
 
+# ------------------------------------------------------------------ order-book recorder
+def test_recorder_compacts_messages_and_writes_hourly_files(tmp_path):
+    from hyperbot import recorder
+
+    book = {"channel": "l2Book", "data": {"coin": "BTC", "time": 1763650000123, "levels": [
+        [{"px": "60000", "sz": "1.5", "n": 3}, {"px": "59999", "sz": "2", "n": 1}],
+        [{"px": "60001", "sz": "0.5", "n": 2}],
+    ]}}
+    trades = {"channel": "trades", "data": [
+        {"coin": "BTC", "side": "B", "px": "60001", "sz": "0.1", "time": 1763650000456, "tid": 7, "hash": "0xabc", "users": ["0x1", "0x2"]},
+    ]}
+    b = recorder.compact(book, levels=1, recv_ms=1763650000200)
+    assert b == [{"t": 1763650000123, "rt": 1763650000200, "ch": "book", "c": "BTC", "b": [[60000.0, 1.5, 3]], "a": [[60001.0, 0.5, 2]]}]
+    t = recorder.compact(trades, recv_ms=1763650000500)
+    assert t[0]["s"] == "B" and t[0]["px"] == 60001.0 and "users" not in t[0] and "hash" not in t[0]
+    assert recorder.compact({"channel": "subscriptionResponse", "data": {}}) == []
+
+    w = recorder.HourlyWriter(tmp_path)
+    for rec in b + t:
+        w.write(rec)
+    w.write({"t": 1763653600000, "rt": 1763653600000, "ch": "gap", "why": "test"})  # next hour: new file
+    w.close()
+    files = sorted(tmp_path.rglob("*.jsonl.gz"))
+    assert len(files) == 2
+    back = list(recorder.read_records(files))
+    assert [r["ch"] for r in back] == ["book", "trade", "gap"]
+
+
+def test_recorder_subscribes_to_book_and_trades():
+    from hyperbot.recorder import subscriptions
+
+    subs = subscriptions(["BTC", "ETH"])
+    got = {(s["subscription"]["type"], s["subscription"].get("coin") or s["subscription"].get("c")) for s in subs}
+    assert got == {(k, c) for k in ("bbo", "l2", "trades") for c in ("BTC", "ETH")}
+    assert all("c" in s["subscription"] for s in subs if s["subscription"]["type"] == "l2")  # this feed names the coin "c"
+
+
+def test_recorder_reads_best_price_and_compressed_book_diffs():
+    import base64
+    import zlib
+
+    from hyperbot.recorder import compact
+
+    bbo = {"channel": "bbo", "data": {"coin": "BTC", "time": 5, "bbo": [{"px": "100", "sz": "2", "n": 3}, None]}}
+    assert compact(bbo, recv_ms=6) == [{"t": 5, "rt": 6, "ch": "bbo", "c": "BTC", "b": [100.0, 2.0, 3], "a": None}]
+
+    snap = {"channel": "l2", "data": {"s": {"coin": "ETH", "time": 7, "levels": [[{"px": "10", "sz": "1", "n": 1}], [{"px": "11", "sz": "2", "n": 2}]]}}}
+    assert compact(snap, recv_ms=8)[0] == {"t": 7, "rt": 8, "ch": "l2s", "c": "ETH", "b": [[10.0, 1.0, 1]], "a": [[11.0, 2.0, 2]]}
+
+    diff = {"c": "ETH", "t": 9, "l": [[{"p": "10.5", "s": "3"}], []], "r": [[0], []]}
+    co = zlib.compressobj(wbits=-15)
+    packed = base64.b64encode(co.compress(json.dumps(diff).encode()) + co.flush()).decode()
+    rec = compact({"channel": "l2", "data": {"c": packed}}, recv_ms=10)[0]
+    assert rec == {"t": 9, "rt": 10, "ch": "l2d", "c": "ETH", "l": [[[10.5, 3.0]], []], "r": [[0], []]}
+    assert compact({"channel": "l2", "data": {"u": diff}}, recv_ms=10)[0] == rec
+
+
 # ------------------------------------------------------------------ AI cost and net profit
 def test_ai_cost_is_subtracted_from_profit(stack):
     from hyperbot.agent import TradingAgent
