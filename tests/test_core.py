@@ -1388,6 +1388,81 @@ def test_context_helpers():
     assert cx.session(datetime(2026, 11, 23, 6, 30, tzinfo=timezone.utc))["minutes_to_binance_funding"] == 90
 
 
+def test_audit3_the_manager_sees_banked_weights_and_rewriting_them_keeps_the_bank(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    monkeypatch.setattr(auto, "tradable_strategies", lambda: ["tsmom"])
+    monkeypatch.setattr(auto, "load_scorecard", lambda s_: None)
+    runner = auto.PortfolioRunner(s, ex)
+    agent = auto.PortfolioAgent(s, ex, data, client=object(), runner=runner)
+    alloc = {"coin": "BTC", "interval": "4h", "strategy": "tsmom", "weight": 0.8, "stop_loss_pct": 5, "take_profit_pct": 0}
+    agent.tool_set_playbook({"allocations": [alloc], "risk_scale": 1.0, "rationale": "r"})
+    runner.state["bank_factor"] = {"BTC": 0.5}  # a partial bank happened
+    shown = agent.tool_get_playbook({})["playbook"]["allocations"][0]["weight"]
+    assert shown == pytest.approx(0.4)
+    agent.tool_set_playbook({"allocations": [{**alloc, "weight": shown}], "risk_scale": 1.0, "rationale": "keep"})
+    assert runner.targets(auto.load_playbook(s))["BTC"]["fraction"] == pytest.approx(0.4)  # still half
+
+
+def test_audit3_k_coins_trade_and_close_under_any_spelling(stack):
+    s, data, broker, ex = stack
+    s.coins = ["BTC", "kPEPE"]
+    data.prices["kPEPE"] = 0.01
+    r = ex.set_target("KPEPE", 100.0, stop_loss_pct=5)
+    assert r["status"] == "executed" and "kPEPE" in broker.account().positions
+    assert ex.set_target("kpepe", 0.0)["status"] == "executed" and "kPEPE" not in broker.account().positions
+
+
+def test_audit3_review_reference_survives_a_restart(stack):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    p1 = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    p1.runner.state.update(last_review=123.0, last_review_equity=9_900.0, last_review_profit=-100.0)
+    auto._write(p1.runner.path, p1.runner.state)
+    p2 = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    assert (p2.last_review, p2.last_review_equity, p2.last_review_profit) == (123.0, 9_900.0, -100.0)
+
+
+def test_audit3_watcher_does_not_repeat_an_event_every_second(tmp_path):
+    w, journal = _watcher(tmp_path, {"BTC": Position("BTC", 50.0, 100.0, 100.0)}, watch_budget_usd=0.0)
+    w._equity = 1000.0
+    now = _feed(w, "hl", "BTC", [100.0] * 10)
+    w.book.liquidation("BTC", now * 1000, "A", 3_000_000)  # worth a review, but the budget is spent
+    for k in range(20):
+        w.decide(now + k * 0.05)
+    assert len(journal.tail(50, kind="watcher")) == 1  # once, not twenty times
+
+
+def test_audit3_quiet_book_still_measures_a_move(tmp_path):
+    w, _ = _watcher(tmp_path, {})
+    t = 1_000_000
+    for i in range(0, 120, 12):  # a quiet alt: a new best price only every 12 s
+        w.book.quote("hl", "PONS", (t + i) * 1000, 1.0)
+    for i in range(120, 145):  # the venue stays alive (other coins quote every second)
+        w.book.quote("hl", "BTC", (t + i) * 1000, 100.0)
+    w.book.quote("hl", "PONS", (t + 144) * 1000, 0.988)  # -1.2%
+    assert w.book.move("hl", "PONS", 30, t + 144) == pytest.approx(-0.012)
+    w.book.reconnected["hl"] = t + 130  # but across a reconnect an old reference is not trusted
+    assert w.book.move("hl", "PONS", 30, t + 144) is None
+
+
+def test_audit3_kill_switch_exclusions_match_the_coin():
+    from hyperbot import auto
+
+    now = time.time()
+    iso = lambda x: auto.datetime.fromtimestamp(x, auto.timezone.utc).isoformat()
+    trades = [{"coin": "BTC", "closed_ts": now, "pnl_usd": -1.0, "legs": ["a@4h"]}, {"coin": "ETH", "closed_ts": now, "pnl_usd": -1.0, "legs": ["a@4h"]}]
+    journal = [{"time": iso(now), "source": "manager", "coin": "ETH", "requested_target_usd": 0.0}]
+    kept = auto.strategy_exits(trades, journal)
+    assert [t["coin"] for t in kept] == ["BTC"]  # only ETH's close was the manager's
+    journal2 = [{"time": iso(now), "source": "autopilot", "coin": "BTC", "reason": "not in the playbook"}]
+    assert auto.strategy_exits(trades, journal2)[0]["coin"] == "ETH"
+
+
 def test_ai_cost_uses_off_peak_prices():
     from datetime import datetime, timezone
 

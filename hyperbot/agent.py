@@ -175,7 +175,10 @@ class TradingAgent:
         return load_history(coin.upper(), interval, days, self.s.data_dir)
 
     def _check_coin(self, coin: str) -> str:
-        coin = coin.upper().strip()
+        from .data import norm_coin
+
+        coin = norm_coin(coin)
+        coin = next((c for c in self.s.coins if c.lower() == coin.lower()), coin)
         if coin not in self.s.coins:
             raise ValueError(f"{coin} is not tradable here. Allowed: {self.s.coins}")
         return coin
@@ -230,8 +233,8 @@ class TradingAgent:
 
     def tool_get_recent_decisions(self, a: dict) -> dict:
         n = max(1, min(int(a.get("count", 10)), 30))
-        noise = {"watcher", "band_skip", "shadow_maker", "protection"}  # high-volume logs that would push decisions out
-        entries = [e for e in self.journal.tail(400) if e.get("kind") not in noise]
+        noise = {"watcher", "band_skip", "shadow_maker", "trail"}  # high-volume logs that would push decisions out
+        entries = [e for e in self.journal.tail(3000) if e.get("kind") not in noise]
         return {"entries": entries[-n:], "note": "watcher events, band skips and shadow-test logs are left out; get_market_pulse shows the live market"}
 
     def tool_set_target_position(self, a: dict) -> dict:
@@ -246,7 +249,7 @@ class TradingAgent:
         )
 
     def tool_close_position(self, a: dict) -> dict:
-        return self.executor.set_target(a["coin"].upper(), 0.0, source="agent", reason=str(a.get("reason", ""))[:500])
+        return self.executor.set_target(str(a["coin"]), 0.0, source="agent", reason=str(a.get("reason", ""))[:500])
 
     def dispatch(self, name: str, args: dict) -> tuple[str, bool]:
         """Run a tool. Returns (json text, is_error)."""

@@ -115,7 +115,9 @@ class Service:
         return {n: {"description": c.description, "defaults": c.defaults} for n, c in REGISTRY.items()}
 
     def _op_backtest(self, a):
-        coin = str(a["coin"]).upper()
+        from .data import norm_coin
+
+        coin = norm_coin(a["coin"])
         interval = a.get("interval", "4h")
         df = load_history(coin, interval, float(a.get("days", 180)), self.s.data_dir)
         strat = get_strategy(a["strategy"], **(a.get("params") or {}))
@@ -136,7 +138,9 @@ class Service:
         return self.tools.tool_get_playbook(a)
 
     def _op_journal(self, a):
-        return self.tools.tool_get_recent_decisions({"count": a.get("count", 15)})
+        # The owner's view is the full journal (watcher events included), not the manager's filtered one.
+        n = max(1, min(int(a.get("count", 15) or 15), 200))
+        return {"entries": self.executor.journal.tail(n)}
 
     def _op_simulation(self, a):
         from .sim import SimTracker

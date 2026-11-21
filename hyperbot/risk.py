@@ -469,7 +469,10 @@ class Executor:
 
         Stop-loss and take-profit are percentages from the current mark price.
         """
-        coin = coin.upper()
+        from .data import norm_coin
+
+        coin = norm_coin(coin)
+        coin = next((c for c in self.s.coins if c.lower() == coin.lower()), coin)  # "KPEPE" from anywhere still means kPEPE
         s = self.s
         acct = self.account()
         cur = acct.positions[coin].notional if coin in acct.positions else 0.0

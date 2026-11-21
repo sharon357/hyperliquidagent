@@ -47,7 +47,15 @@ def _write(path: Path, obj) -> None:
     """Write JSON atomically, so a reader never sees a half-written file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(obj, indent=2, default=str), encoding="utf-8")
+    for attempt in range(5):
+        try:
+            text = json.dumps(obj, indent=2, default=str)  # another thread may change a nested dict meanwhile
+            break
+        except RuntimeError:
+            if attempt == 4:
+                raise
+            time.sleep(0.01)
+    tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -791,7 +799,7 @@ How the pieces work:
 - `pbo` is the probability that a row's tuned parameters are overfit. It comes from re-running the parameter search on every half of the history and checking how the winner did on the other half. Near 0 means the tuning keeps finding something that works on unseen data; 0.5 or more means choosing the best backtest was no better than choosing at random, and that row's fitted numbers should be ignored however good they look.
 - The walk-forward tests leave a gap (an embargo) between the data parameters are chosen on and the data they are tested on, so nothing leaks across the boundary.
 - Three columns measure luck. `psr` is the probability that a strategy's true Sharpe ratio is above zero given how short and lumpy its record is. `dsr` is the same probability after allowing for the fact that it is one of `candidates_tested` rows you are choosing among; the best of many worthless strategies always looks good, and `dsr` is what remains after discounting that. `half_kelly` is half the leverage that would maximise long-run growth if the out-of-sample record were the truth, so treat it as a ceiling on that strategy's weight, never a target.
-- Orders below the exchange minimum (`min_order_usd` in the account's risk limits) are skipped, so on a small account a position only exists if weight x risk_scale x equity for that coin clears it. Work out the dollar size before you choose: fewer, larger allocations on one or two coins are the only way a small account can trade at all, and you may use leverage up to `max_leverage` when the evidence and the stop distance justify it.
+- Orders below the exchange minimum (`min_order_usd` in the account's risk limits) are skipped, so on a small account a position only exists if weight x risk_scale x equity for that coin, after the risk overlay has scaled it (`vol_scale` under `risk_overlay`, which can be 0.25-0.5 on volatile days), clears it. Work out the dollar size before you choose: fewer, larger allocations on one or two coins are the only way a small account can trade at all, and you may use leverage up to `max_leverage` when the evidence and the stop distance justify it.
 - Each allocation can carry a `take_profit_pct`: the position is closed when price has moved that far in its favour. Use it when you expect a move of a particular size (a bounce to a level, a mean-reversion target); leave it at 0 for trend allocations, which make their money by letting winners run.
 - Every trade has three exits, and you set all of them: the stop (the idea is wrong), the take-profit (the idea has paid), and `max_hold_hours` (the idea has run out of time). A trade taken for a specific catalyst or a short-term bounce should carry a time limit: if the move has not come in the window you expected, the reason for the trade is gone even though neither price level was hit. Leave it at 0 for trend allocations.
 - Correlated legs are one bet. Before finalising weights, `analyze_portfolio` shows how the candidates' out-of-sample returns move together and gives hierarchical-risk-parity weights, which split risk across genuinely different bets instead of across tickers. Use it to decide how much is really riding on one view.
@@ -1017,6 +1025,20 @@ def signalled_legs(trades: list[dict]) -> dict[str, list[tuple[float, list[str]]
     return out
 
 
+def strategy_exits(trades: list[dict], journal_trades: list[dict]) -> list[dict]:
+    """The round trips a strategy itself ended. Left out: closes by the manager, the owner or the watcher, closes
+    caused by a coin leaving the playbook, and profit-target banks, which are someone else's decision. Matched on
+    coin and time."""
+    others = []
+    for e in journal_trades:
+        reason = str(e.get("reason", ""))
+        external = e.get("source") in ("manager", "api", "watcher", "agent")
+        dropped = reason.startswith("not in the playbook") or "profit target" in reason
+        if (external or dropped) and e.get("time"):
+            others.append((norm_coin(e.get("coin", "")), datetime.fromisoformat(e["time"]).timestamp()))
+    return [tr for tr in trades if not any(c == tr["coin"] and abs(_trade_close_ts(tr) - t) <= 120 for c, t in others)]
+
+
 def _trade_close_ts(trade: dict) -> float:
     return float(trade.get("closed_ts") or 0.0)
 
@@ -1151,7 +1173,19 @@ class PortfolioAgent(TradingAgent):
         if not fills:
             return {"closed_trades": 0, "note": "no fills in this window (paper accounts keep no exchange history)"}
         playbooks = self.journal.tail(500, kind="playbook")
-        return {"days": days, **track_record(fills, playbooks)}
+        journal_trades = self.journal.tail(2000, kind="trade")
+        # The same attribution the kill switch uses: a trade is charged to the legs that were signalling when it opened.
+        out = track_record(fills, playbooks, signalled=signalled_legs(journal_trades))
+        by_own: dict[str, dict] = {}
+        for tr in strategy_exits(track_record(fills, playbooks, max_trades=10_000, signalled=signalled_legs(journal_trades))["trades"], journal_trades):
+            for leg in tr["legs"]:
+                b = by_own.setdefault(leg, {"trades": 0, "wins": 0, "pnl_usd": 0.0})
+                b["trades"] += 1
+                b["wins"] += tr["pnl_usd"] > 0
+                b["pnl_usd"] = round(b["pnl_usd"] + tr["pnl_usd"] / len(tr["legs"]), 2)
+        out["by_strategy_own_exits"] = by_own
+        out["note"] = out.get("note", "") + " by_strategy_own_exits leaves out closes by you, the owner or the watcher and profit-target banks: it is what the kill switch judges."
+        return {"days": days, **out}
 
     def tool_analyze_portfolio(self, a: dict) -> dict:
         keys = [f"{norm_coin(x['coin'])}|{x['interval']}|{x['strategy']}" for x in a.get("legs") or []]
@@ -1251,6 +1285,12 @@ class PortfolioAgent(TradingAgent):
             live = {c: {"net_target_fraction": round(t["fraction"], 3), "signals": t["parts"]} for c, t in self.runner.targets(pb, commit=False).items()}
         except Exception as e:
             live = {"error": str(e)}
+        bank = self.runner.state.get("bank_factor", {})
+        if bank:
+            # Show the weights as they stand after a partial bank. Rewriting them as shown keeps the banked
+            # share banked; writing larger weights is a deliberate decision to add back.
+            pb = {**pb, "allocations": [{**a, "weight": round(a["weight"] * float(bank.get(a["coin"], 1.0)), 4)} for a in pb.get("allocations", [])],
+                  "note": "weights shown after the partial bank; write them as they are to keep what was banked"}
         return {
             "playbook": pb,
             "live_targets": live,
@@ -1321,8 +1361,8 @@ class AutoPilot:
         self.on_event = on_event
         self.runner = PortfolioRunner(settings, executor)
         self.last_review = float(self.runner.state.get("last_review", 0.0))  # persisted: a restart is not a reason to review
-        self.last_review_equity = 0.0
-        self.last_review_profit: float | None = None  # equity minus deposits at the last review of any kind
+        self.last_review_equity = float(self.runner.state.get("last_review_equity", 0.0))
+        self.last_review_profit: float | None = self.runner.state.get("last_review_profit")  # equity minus deposits at the last review of any kind
         self.last_event_review = 0.0
         self.event_cooldown = 30 * 60  # at most one unscheduled review per half hour
         self.last_owner_review = 0.0
@@ -1343,7 +1383,9 @@ class AutoPilot:
         "the account should hold now: stay out, re-enter the same way, or take the other side. "
     )
     BANK_ASK = (
-        "Profit has been banked and capital is free. Decide what to do with it for the next leg toward the target. Look "
+        "Profit has been banked and capital is free. `get_playbook` shows the weights already halved by the bank: "
+        "rewriting a leg at that weight keeps the banked half banked; a larger weight buys it back, so only do that "
+        "if the leg deserves it at today's price. Decide what to do with it for the next leg toward the target. Look "
         "across the whole universe first. Do not simply add back to positions that were just reduced: what is left of "
         "them is still running, and re-enter a trade that was closed only if it is still among the best available at "
         "the current price. "
@@ -1496,11 +1538,7 @@ class AutoPilot:
             return
         journal_trades = self.executor.journal.tail(2000, kind="trade")
         record = track_record(fills, self.executor.journal.tail(500, kind="playbook"), max_trades=10_000, signalled=signalled_legs(journal_trades))
-        # Leave out trades a person or another part of the system closed (manager, owner, watcher): those exits
-        # are not the strategy's own, and charging them to it would switch off rules for someone else's decision.
-        others = [datetime.fromisoformat(e["time"]).timestamp() for e in journal_trades
-                  if e.get("source") in ("manager", "api", "watcher", "agent") and abs(float(e.get("requested_target_usd") or 0)) < 1e-9]
-        own = [tr for tr in record["trades"] if not any(abs(_trade_close_ts(tr) - t) <= 120 for t in others)]
+        own = strategy_exits(record["trades"], journal_trades)
         by: dict[str, dict] = {}
         for tr in own:
             for leg in tr["legs"]:
@@ -1567,9 +1605,11 @@ class AutoPilot:
         banked = self._bank(equity, profit)
         if banked:
             self.last_review_equity, self.last_review_profit = equity, profit
+            self.runner.state.update(last_review_equity=equity, last_review_profit=profit)
             self.manage(card, fresh, event=banked, ask=self.BANK_ASK)
         elif fresh or resized or load_playbook(self.s) is None or time.time() - self.last_review > self.review_seconds:
             self.last_review_equity, self.last_review_profit = equity, profit
+            self.runner.state.update(last_review_equity=equity, last_review_profit=profit)
             self.manage(card, fresh)
         with self.lock:  # only the part that trades holds the account lock
             results = self.runner.step(load_playbook(self.s))
@@ -1591,6 +1631,7 @@ class AutoPilot:
             self.last_review = time.time()
             self.runner.state["last_review"] = self.last_review
             self.last_review_equity, self.last_review_profit = equity, profit
+            self.runner.state.update(last_review_equity=equity, last_review_profit=profit)
             self.log(f"the owner asked for a review ({asked}): reviewing now")
             self.manage(card, False, event=f"the owner asked for a review now: {asked}", ask=self.OWNER_ASK)
             with self.lock:
@@ -1600,6 +1641,7 @@ class AutoPilot:
             # itself per coin and per day, so the half-hour event cooldown does not apply.
             self.last_event_review = time.time()
             self.last_review_equity, self.last_review_profit = equity, profit
+            self.runner.state.update(last_review_equity=equity, last_review_profit=profit)
             self.log(f"watcher event: {watched}: reviewing now")
             self.manage(card, False, event=f"the order-book watcher reports: {watched}", ask=self.WATCH_ASK)
             with self.lock:
@@ -1609,6 +1651,7 @@ class AutoPilot:
             # next instead of waiting for the scheduled review.
             self.last_event_review = time.time()
             self.last_review_equity, self.last_review_profit = equity, profit
+            self.runner.state.update(last_review_equity=equity, last_review_profit=profit)
             self.log(f"{event}: reviewing now")
             self.manage(card, False, event=event, ask=ask)
             with self.lock:

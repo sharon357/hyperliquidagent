@@ -55,11 +55,16 @@ class PriceBook:
         self.ctx: dict[str, deque] = defaultdict(lambda: deque(maxlen=300))  # 5 hours, for 4h open-interest change
         # per second: (second, USD bid depth within DEPTH_BPS of mid, USD ask depth, spread in bp), Hyperliquid
         self.depth: dict[str, deque] = defaultdict(lambda: deque(maxlen=HISTORY_S))
+        # Last second any quote arrived per venue, and when each venue's connection was last re-opened. The
+        # best-price feed only sends on a change, so a quiet coin has old samples while its feed is fine.
+        self.heard: dict[str, int] = {}
+        self.reconnected: dict[str, float] = {}
         self.lock = threading.Lock()
 
     def quote(self, venue: str, coin: str, t_ms: int, mid: float) -> None:
         sec = int(t_ms // 1000)
         with self.lock:
+            self.heard[venue] = max(self.heard.get(venue, 0), sec)  # the connection is alive
             q = self.px[(venue, coin)]
             if q and q[-1][0] == sec:
                 q[-1] = (sec, mid)  # latest quote in the same second wins
@@ -173,10 +178,16 @@ class PriceBook:
         """Return over the last `window` seconds, as a fraction, or None without enough data."""
         with self.lock:
             q = list(self.px.get((venue, coin), ()))
-        if len(q) < 2 or now - q[-1][0] > 10:  # stale feed
+            heard = self.heard.get(venue, 0)
+            since = self.reconnected.get(venue, 0.0)
+        if len(q) < 2 or now - heard > 10:  # the venue's feed itself has gone quiet: no reading
             return None
         past = [(s, m) for s, m in q if s <= now - window]
-        if not past or now - past[-1][0] > window + 5:  # after a feed gap the last old sample is minutes old
+        if not past:
+            return None
+        # With the connection alive the whole time, the last quote before the window is still the price then
+        # (quotes only arrive on a change). Across a reconnect it may be stale, so it must be newer than that.
+        if past[-1][0] < since and now - past[-1][0] > window + 5:
             return None
         return q[-1][1] / past[-1][1] - 1
 
@@ -334,7 +345,7 @@ class MarketWatcher:
                 self._bs_coin = {c.upper() + "USDT": c for c in coins if c.upper() + "USDT" in spot}
                 if spot:
                     jobs.append(("watch-binance-spot", "wss://stream.binance.com:9443/stream?streams=" + "/".join(f"{x.lower()}@aggTrade" for x in spot), [], self._on_bn_spot, None))
-            sink = _Discard()
+            sink = _Discard(self.book, self.log)
             threads = [threading.Thread(target=_stream, args=(n, u, o, h, sink, lambda m: None, local_stop, p), daemon=True, name=n) for n, u, o, h, p in jobs]
             for t in threads:
                 t.start()
@@ -431,7 +442,7 @@ class MarketWatcher:
             # Flow burst: aggressive buying (or selling) far beyond normal, against the position, on either venue.
             for venue, name in (("bn", "Binance"), ("hl", "Hyperliquid")):
                 z, net = self.book.flow_z(venue, coin, 60, now)
-                if z is not None and -side * z >= 5 and abs(net) >= 250_000:
+                if z is not None and -side * z >= 5 and -side * net >= 250_000:
                     usual = self.book.usual_move(venue, coin, 60) or 0.002
                     out.append({
                         "kind": "flow_burst", "coin": coin, "venue": name, "flow_z": round(z, 1), "net_flow_60s_usd": round(net),
@@ -513,6 +524,10 @@ class MarketWatcher:
             if ev.get("act") and self.s.watch_act and room:
                 closed = self.act(ev)
                 ev["acted"] = closed
+                if not closed:
+                    # The close did not go through (rejected, or nothing to close): try again in a minute, not
+                    # every second, since each attempt pulls and restores the coin's stop.
+                    self.last_event[key] = now - 600 + 60
                 if closed:
                     self.acted["count"] += 1
                     self.acted["by_coin"][ev["coin"]] = self.acted["by_coin"].get(ev["coin"], 0) + 1
@@ -536,11 +551,14 @@ class MarketWatcher:
             if ev.get("acted"):
                 self.last_event[key] = now
                 continue
-            if worth and affordable and best is None:
-                best = ev
-                self.last_event[key] = now  # only a review or an action starts the ten-minute quiet period
-            elif worth and not affordable:
-                self.log(f"watcher: {ev['what']}; worth a review but today's ${self.s.watch_budget_usd:.2f} budget is spent")
+            if worth:
+                # Whether it gets the review or is folded into the one that does (or the budget is spent), an
+                # event that deserved a review starts its quiet period: no repeat every second.
+                self.last_event[key] = now
+                if affordable and best is None:
+                    best = ev
+                elif not affordable:
+                    self.log(f"watcher: {ev['what']}; worth a review but today's ${self.s.watch_budget_usd:.2f} budget is spent")
         try:
             st = self.pilot.runner.state
             st["watcher"] = {"acted": self.acted, "spent": self.spent}
@@ -559,7 +577,7 @@ class MarketWatcher:
             return done[0]
         if best:
             self.spent["usd"] += best["review_cost_usd"]
-            others = [e["what"] for e in evs if e is not best]
+            others = [e["what"] for e in evs if e is not best and e.get("worth_a_review")]
             self.pilot.runner.watcher_event = (
                 f"{best['what']}. About ${best['at_stake_usd']:.2f} is at stake against a review costing ${best['review_cost_usd']:.3f}"
                 + (f". Also: {'; '.join(others)}" if others else "")
@@ -710,9 +728,20 @@ class MarketWatcher:
 
 
 class _Discard:
-    """A writer that keeps nothing: the watcher uses the recorder's stream loop for its reconnect logic only."""
+    """A writer that keeps nothing: the watcher uses the recorder's stream loop for its reconnect logic only.
+    It does note each reconnect, so price references from before the gap are not trusted."""
 
     count = 0
+    VENUE = {"watch-hyperliquid": "hl", "watch-binance-book": "bn"}
+
+    def __init__(self, book=None, log=None):
+        self.book, self.log = book, log
 
     def write(self, rec: dict) -> None:
-        pass
+        if rec.get("ch") == "gap" and self.book is not None:
+            venue = self.VENUE.get(rec.get("src", ""))
+            if venue:
+                with self.book.lock:
+                    self.book.reconnected[venue] = time.time()
+            if self.log:
+                self.log(f"watcher: {rec.get('src')} feed dropped ({str(rec.get('why', ''))[:80]}); reconnecting")
