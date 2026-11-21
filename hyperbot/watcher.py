@@ -30,12 +30,13 @@ import time
 from collections import defaultdict, deque
 from typing import Callable
 
+import numpy as np
 import requests
 
 from .recorder import BINANCE_BOOK_URL, BINANCE_MARKET_URL, WS_URL, binance_symbol
 from .risk import AICostLedger, utc_now
 
-HISTORY_S = 900  # seconds of one-per-second prices kept per coin and venue
+HISTORY_S = 3600  # seconds of one-per-second prices, flows and book readings kept per coin and venue
 ACT_PROBABILITY = 0.5  # rough chance a fast adverse move changes the manager's decision
 
 
@@ -44,7 +45,13 @@ class PriceBook:
 
     def __init__(self):
         self.px: dict[tuple[str, str], deque] = defaultdict(lambda: deque(maxlen=HISTORY_S))
-        self.liq: dict[str, deque] = defaultdict(lambda: deque(maxlen=2000))
+        self.liq: dict[str, deque] = defaultdict(lambda: deque(maxlen=5000))
+        # per second: [second, aggressive buy USD, aggressive sell USD]
+        self.flow: dict[tuple[str, str], deque] = defaultdict(lambda: deque(maxlen=HISTORY_S))
+        # per second: (second, (bid size - ask size) / (bid size + ask size)) at the top of Hyperliquid's book
+        self.imb: dict[str, deque] = defaultdict(lambda: deque(maxlen=HISTORY_S))
+        # once a minute: (time, funding per hour, open interest USD)
+        self.ctx: dict[str, deque] = defaultdict(lambda: deque(maxlen=120))
         self.lock = threading.Lock()
 
     def quote(self, venue: str, coin: str, t_ms: int, mid: float) -> None:
@@ -55,6 +62,81 @@ class PriceBook:
                 q[-1] = (sec, mid)  # latest quote in the same second wins
             elif not q or sec > q[-1][0]:
                 q.append((sec, mid))
+
+    def trade(self, venue: str, coin: str, t_ms: int, side: str, usd: float) -> None:
+        """An aggressive trade: side "B" = the taker bought."""
+        sec = int(t_ms // 1000)
+        with self.lock:
+            q = self.flow[(venue, coin)]
+            if not q or sec > q[-1][0]:
+                q.append([sec, 0.0, 0.0])
+            elif sec < q[-1][0]:
+                return  # late print for a second already closed: drop it
+            q[-1][1 if side == "B" else 2] += usd
+
+    def imbalance(self, coin: str, t_ms: int, value: float) -> None:
+        sec = int(t_ms // 1000)
+        with self.lock:
+            q = self.imb[coin]
+            if q and q[-1][0] == sec:
+                q[-1] = (sec, value)
+            elif not q or sec > q[-1][0]:
+                q.append((sec, value))
+
+    def context(self, coin: str, t: float, funding_hourly: float, oi_usd: float) -> None:
+        with self.lock:
+            self.ctx[coin].append((t, funding_hourly, oi_usd))
+
+    def flows(self, venue: str, coin: str, window: float, now: float) -> tuple[float, float]:
+        """(aggressive buy USD, aggressive sell USD) over the last `window` seconds."""
+        with self.lock:
+            q = list(self.flow.get((venue, coin), ()))
+        buy = sum(b for t, b, a in q if t > now - window)
+        sell = sum(a for t, b, a in q if t > now - window)
+        return buy, sell
+
+    def flow_z(self, venue: str, coin: str, window: float, now: float) -> tuple[float | None, float]:
+        """How unusual the last `window` seconds' net aggressive flow is (robust z-score against the
+        earlier windows in the stored hour), and that net flow in USD."""
+        with self.lock:
+            q = list(self.flow.get((venue, coin), ()))
+        if not q:
+            return None, 0.0
+        step = int(window)
+        nets: dict[int, float] = defaultdict(float)
+        for t, b, a in q:
+            nets[int((now - t) // step)] += b - a
+        cur = nets.pop(0, 0.0)
+        hist = [nets.get(k, 0.0) for k in range(1, int(HISTORY_S // step))]
+        hist = [x for x in hist if x != 0.0] or hist
+        if len(hist) < 10:
+            return None, cur
+        med = float(np.median(hist))
+        mad = float(np.median([abs(x - med) for x in hist])) * 1.4826
+        return ((cur - med) / mad if mad > 0 else None), cur
+
+    def volume_ratio(self, venue: str, coin: str, window: float, now: float) -> float | None:
+        """Traded volume in the last `window` seconds against the median of earlier windows."""
+        with self.lock:
+            q = list(self.flow.get((venue, coin), ()))
+        if not q:
+            return None
+        step = int(window)
+        vols: dict[int, float] = defaultdict(float)
+        for t, b, a in q:
+            vols[int((now - t) // step)] += b + a
+        cur = vols.pop(0, 0.0)
+        hist = [vols.get(k, 0.0) for k in range(1, int(HISTORY_S // step))]
+        hist = [x for x in hist if x > 0]
+        if len(hist) < 10:
+            return None
+        med = float(np.median(hist))
+        return cur / med if med > 0 else None
+
+    def avg_imbalance(self, coin: str, window: float, now: float) -> float | None:
+        with self.lock:
+            q = [v for t, v in self.imb.get(coin, ()) if t > now - window]
+        return float(np.mean(q)) if q else None
 
     def liquidation(self, coin: str, t_ms: int, side: str, notional: float) -> None:
         with self.lock:
@@ -112,7 +194,14 @@ class MarketWatcher:
         if msg.get("channel") == "bbo" and isinstance(d, dict):
             bid, ask = (d.get("bbo") or [None, None])[:2]
             if bid and ask:
-                self.book.quote("hl", d["coin"], int(d.get("time", time.time() * 1000)), (float(bid["px"]) + float(ask["px"])) / 2)
+                t = int(d.get("time", time.time() * 1000))
+                self.book.quote("hl", d["coin"], t, (float(bid["px"]) + float(ask["px"])) / 2)
+                bs, as_ = float(bid["sz"]), float(ask["sz"])
+                if bs + as_ > 0:
+                    self.book.imbalance(d["coin"], t, (bs - as_) / (bs + as_))
+        elif msg.get("channel") == "trades" and isinstance(d, list):
+            for x in d:
+                self.book.trade("hl", x["coin"], int(x["time"]), x["side"], float(x["px"]) * float(x["sz"]))
         return []
 
     def _on_bn(self, msg: dict) -> list:
@@ -122,6 +211,11 @@ class MarketWatcher:
             coin = self._bn_coin.get(d.get("s"))
             if coin:
                 self.book.quote("bn", coin, int(d.get("T") or d.get("E") or time.time() * 1000), (float(d["b"]) + float(d["a"])) / 2)
+        elif e == "aggTrade":
+            coin = self._bn_coin.get(d.get("s"))
+            if coin:
+                # m = the buyer is the maker, so the aggressor sold
+                self.book.trade("bn", coin, int(d["T"]), "A" if d.get("m") else "B", float(d["p"]) * float(d["q"]))
         elif e == "forceOrder":
             o = d.get("o") or {}
             coin = self._bn_coin.get(o.get("s"))
@@ -162,7 +256,7 @@ class MarketWatcher:
             self.coins = coins
             self._bn_coin = {}
             local_stop = threading.Event()
-            hl_subs = [{"method": "subscribe", "subscription": {"type": "bbo", "coin": c}} for c in coins]
+            hl_subs = [{"method": "subscribe", "subscription": {"type": t, "coin": c}} for c in coins for t in ("bbo", "trades")]
             jobs = [("watch-hyperliquid", WS_URL, hl_subs, self._on_hl, {"method": "ping"})]
             if self.binance:
                 syms = self._binance_symbols(coins)
@@ -170,7 +264,7 @@ class MarketWatcher:
                 if syms:
                     low = [x.lower() for x in syms]
                     jobs.append(("watch-binance-book", BINANCE_BOOK_URL + "/".join(f"{x}@bookTicker" for x in low), [], self._on_bn, None))
-                    jobs.append(("watch-binance-liq", BINANCE_MARKET_URL + "/".join(f"{x}@forceOrder" for x in low), [], self._on_bn, None))
+                    jobs.append(("watch-binance-flow", BINANCE_MARKET_URL + "/".join(f"{x}@forceOrder/{x}@aggTrade" for x in low), [], self._on_bn, None))
             sink = _Discard()
             threads = [threading.Thread(target=_stream, args=(n, u, o, h, sink, lambda m: None, local_stop, p), daemon=True, name=n) for n, u, o, h, p in jobs]
             for t in threads:
@@ -251,6 +345,28 @@ class MarketWatcher:
                             f"{'Binance' if venue == 'bn' else 'Hyperliquid'} (usual {usual * 100:.2f}%)",
                 })
             hurt = "A" if side > 0 else "B"  # longs force-sold hurt a long; shorts force-bought hurt a short
+            # Squeeze / cascade: our side being liquidated on Binance while price runs against us over 5 minutes.
+            m5 = max((-side * m for m in (self.book.move("bn", coin, 300, now), self.book.move("hl", coin, 300, now)) if m is not None), default=None)
+            liq5 = self.book.liquidated(coin, hurt, 300, now)
+            if m5 is not None and m5 >= 0.01 and liq5 >= 500_000:
+                out.append({
+                    "kind": "squeeze" if side < 0 else "cascade", "coin": coin, "move_5m_pct": round(m5 * 100, 2), "liquidated_5m_usd": round(liq5),
+                    "position_usd": round(pos.notional, 2), "at_stake_usd": round(notional * m5 * ACT_PROBABILITY, 2),
+                    "what": f"{'short squeeze' if side < 0 else 'long cascade'} on {coin}: {m5 * 100:.2f}% against us in 5 min with "
+                            f"${liq5:,.0f} of {'shorts' if side < 0 else 'longs'} liquidated on Binance",
+                })
+            # Flow burst: aggressive buying (or selling) far beyond normal, against the position, on either venue.
+            for venue, name in (("bn", "Binance"), ("hl", "Hyperliquid")):
+                z, net = self.book.flow_z(venue, coin, 60, now)
+                if z is not None and -side * z >= 5 and abs(net) >= 250_000:
+                    usual = self.book.usual_move(venue, coin, 60) or 0.002
+                    out.append({
+                        "kind": "flow_burst", "coin": coin, "venue": name, "flow_z": round(z, 1), "net_flow_60s_usd": round(net),
+                        "position_usd": round(pos.notional, 2), "at_stake_usd": round(notional * max(3 * usual, 0.003) * ACT_PROBABILITY, 2),
+                        "what": f"{name} {coin}: ${abs(net):,.0f} net aggressive {'buying' if net > 0 else 'selling'} in 60s "
+                                f"({abs(z):.0f}x its usual spread), against our {'long' if side > 0 else 'short'}",
+                    })
+                    break
             burst = self.book.liquidated(coin, hurt, w, now)
             if burst >= 250_000:
                 # A cascade on the big venue tends to carry on for a while; assume it could cost half a percent.
@@ -355,8 +471,69 @@ class MarketWatcher:
             self.wake.set()
         return best
 
+    def _poll_context(self) -> None:
+        """Funding and open interest for the watched coins, once a minute (one request for all coins)."""
+        from .data import HLData
+
+        data = HLData()
+        while not self.stop.is_set():
+            try:
+                ctxs = data.asset_contexts()
+                now = time.time()
+                for c in self.coins:
+                    x = ctxs.get(c)
+                    if x:
+                        self.book.context(c, now, float(x.get("funding_hourly") or 0.0), float(x.get("open_interest_usd") or 0.0))
+            except Exception:
+                pass
+            self.stop.wait(60)
+
+    def pulse(self, coins: list[str] | None = None, now: float | None = None) -> dict:
+        """What the last 5 and 60 minutes looked like per coin: moves on both venues, aggressive order flow,
+        volume against normal, liquidations by side, the top of Hyperliquid's book, funding and open interest."""
+        now = now or time.time()
+        out = {}
+        for c in coins or self.coins:
+            row: dict = {}
+            for venue, name in (("hl", "hyperliquid"), ("bn", "binance")):
+                m5, m60 = self.book.move(venue, c, 300, now), self.book.move(venue, c, 3600 - 5, now)
+                b5, s5 = self.book.flows(venue, c, 300, now)
+                b60, s60 = self.book.flows(venue, c, 3600, now)
+                if m5 is None and not (b60 + s60):
+                    continue
+                z, _ = self.book.flow_z(venue, c, 300, now)
+                vr = self.book.volume_ratio(venue, c, 300, now)
+                row[name] = {
+                    "move_5m_pct": None if m5 is None else round(m5 * 100, 2),
+                    "move_60m_pct": None if m60 is None else round(m60 * 100, 2),
+                    "net_aggressive_flow_5m_usd": round(b5 - s5), "buy_share_5m": round(b5 / (b5 + s5), 2) if b5 + s5 else None,
+                    "net_aggressive_flow_60m_usd": round(b60 - s60), "buy_share_60m": round(b60 / (b60 + s60), 2) if b60 + s60 else None,
+                    "flow_5m_unusualness_z": None if z is None else round(z, 1),
+                    "volume_5m_vs_normal": None if vr is None else round(vr, 1),
+                }
+            liq = {k: round(self.book.liquidated(c, side, win, now)) for k, side, win in
+                   (("longs_liquidated_5m_usd", "A", 300), ("shorts_liquidated_5m_usd", "B", 300),
+                    ("longs_liquidated_60m_usd", "A", 3600), ("shorts_liquidated_60m_usd", "B", 3600))}
+            if any(liq.values()):
+                row["binance_liquidations"] = liq
+            imb = self.book.avg_imbalance(c, 60, now)
+            if imb is not None:
+                row["hl_top_of_book_imbalance_60s"] = round(imb, 2)  # +1 all bids, -1 all asks
+            with self.book.lock:
+                cx = list(self.book.ctx.get(c, ()))
+            if cx:
+                last = cx[-1]
+                old = next((x for x in cx if x[0] >= last[0] - 3600), cx[0])
+                row["funding_annual_pct"] = round(last[1] * 24 * 365 * 100, 1)
+                if old[2] > 0:
+                    row["open_interest_change_60m_pct"] = round((last[2] / old[2] - 1) * 100, 1)
+            if row:
+                out[c] = row
+        return out
+
     def run(self) -> None:
         threading.Thread(target=self._run_streams, daemon=True, name="watcher-streams").start()
+        threading.Thread(target=self._poll_context, daemon=True, name="watcher-context").start()
         while not self.stop.wait(1.0):
             try:
                 self.decide()

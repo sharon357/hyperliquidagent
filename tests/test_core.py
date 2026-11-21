@@ -1203,6 +1203,48 @@ def test_watcher_needs_a_meaningful_stake_to_wake_the_manager(tmp_path):
     assert journal.tail(1, kind="watcher")[0]["worth_a_review"] is False
 
 
+def test_watcher_spots_a_short_squeeze_and_a_flow_burst_against_a_short(tmp_path):
+    w, journal = _watcher(tmp_path, {"BTC": Position("BTC", -50.0, 100.0, 100.0)})  # a $5,000 short
+    w._equity = 1000.0
+    start = 1_000_000
+    rng = np.random.default_rng(11)
+    for i in range(1200):  # 20 quiet minutes: noisy two-way flow
+        sec = start + i
+        w.book.quote("bn", "BTC", sec * 1000, 100.0)
+        w.book.trade("bn", "BTC", sec * 1000, "B" if rng.random() < 0.5 else "A", float(rng.uniform(2_000, 18_000)))
+    now = start + 1200
+    for k in range(300):  # 5 minutes: price +1.5%, heavy taker buying, shorts force-bought
+        sec = now + k
+        w.book.quote("bn", "BTC", sec * 1000, 100.0 * (1 + 0.015 * (k + 1) / 300))
+        w.book.trade("bn", "BTC", sec * 1000, "B", 20_000.0)
+    end = now + 299
+    w.book.liquidation("BTC", end * 1000, "B", 800_000)
+    kinds = {e["kind"] for e in w.events(end)}
+    assert "squeeze" in kinds and "flow_burst" in kinds
+    ev = w.decide(end)
+    assert ev and w.wake.is_set() and w.pilot.runner.watcher_event
+    pulse = w.pulse(["BTC"], end)["BTC"]
+    assert pulse["binance"]["buy_share_5m"] == 1.0 and pulse["binance"]["move_5m_pct"] > 1.0
+    assert pulse["binance_liquidations"]["shorts_liquidated_5m_usd"] == 800_000
+
+
+def test_market_pulse_tool_without_a_watcher(stack):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    agent = auto.PortfolioAgent(s, ex, data, client=object(), runner=auto.PortfolioRunner(s, ex))
+    assert "get_market_pulse" in {t["name"] for t in agent.tool_defs}
+    assert "not running" in agent.tool_get_market_pulse({"coins": []})["note"]
+
+
+def test_vol_target_can_cut_a_very_volatile_book_to_a_quarter():
+    from hyperbot.overlay import vol_scale
+
+    cov = pd.DataFrame([[(0.08 ** 2) / 6]], index=["X"], columns=["X"])  # 8% a day: ~150% a year
+    assert vol_scale({"X": 1.0}, cov, 0.40, 2.0, None, 0.25)[0] == pytest.approx(0.40 / (0.08 * np.sqrt(365)), rel=1e-6)
+    assert vol_scale({"X": 1.0}, cov, 0.40, 2.0, None)[0] == 0.5  # without a floor setting: halving at most
+
+
 def test_ai_cost_uses_off_peak_prices():
     from datetime import datetime, timezone
 

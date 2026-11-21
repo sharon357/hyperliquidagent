@@ -375,6 +375,7 @@ class PortfolioRunner:
         self.state = _read(self.path) or {"applied": {}, "blocked": {}}
         self.review_requested: str | None = None  # set when a stop, target or time limit closes a position
         self.owner_review: str | None = None  # set through the API when the owner asks for a review now
+        self.watcher = None  # the order-book watcher, when one runs in this process
         self.watcher_event: str | None = None  # set by the order-book watcher when an event is worth a review
 
     def _day_state(self) -> dict:
@@ -567,7 +568,7 @@ class PortfolioRunner:
             return out  # not enough history to measure risk: leave the playbook's sizes as they are
         info: dict = {}
         if s.vol_target_pct > 0:
-            scale, vol = overlay.vol_scale(weights, cov, s.vol_target_pct / 100, s.vol_scale_max, self.state.get("vol_scale"))
+            scale, vol = overlay.vol_scale(weights, cov, s.vol_target_pct / 100, s.vol_scale_max, self.state.get("vol_scale"), s.vol_scale_min)
             self.state["vol_scale"] = scale
             weights = {c: w * scale for c, w in weights.items()}
             info.update(forecast_vol_pct=round(vol * 100, 1), vol_scale=round(scale, 3))
@@ -772,8 +773,8 @@ How the pieces work:
 - After a stop-out (exchange stop, trailing stop or time limit) the same side of that coin is shut for a cooldown, shown with hours left under `cooldown_after_stop` in `get_playbook`. Writing a new playbook does not lift it, and the engine will hold that side flat until it expires; the opposite side is open if the evidence points there. Use the time to look elsewhere instead of re-entering the chop that just stopped you.
 - Call `get_track_record` at every review before writing a playbook. It is the only place you see what your decisions actually earned, after fees, per strategy and timeframe. The research scorecard is a backtest; this is the live result. When a rule or a sleeve keeps losing live over several trades (for example losses several times the size of its wins), cut its weight or drop it even if its backtest looks good, and say so in the rationale. Weigh live results by how many trades they rest on: two trades prove nothing, ten start to.
 - A kill switch in code switches off any strategy@timeframe whose live trades over the last two weeks are a net loss across 15 or more trades, for a week. `get_playbook` lists them under `strategies_switched_off`; the engine ignores them in any playbook, so do not allocate to them, and use the time to back what is working instead.
-- Two portfolio controls in code then resize the whole book, whatever the playbook says (`get_playbook` shows them under `risk_overlay`): a volatility target scales every position so the book's forecast annual volatility is about the owner's target (never more than double or less than half your sizes), and a net cap keeps net exposure in BTC terms (each coin's size x its beta to BTC) within 1x equity by shrinking the side that dominates. A five-year backtest of this book showed that running it at 2x mostly one way lost 98% at the worst point, while these controls kept the edge with no losing year. So your weights set the mix and the relative conviction; the controls set the total. Several correlated shorts will be shrunk together; a long leg that genuinely hedges lets the shorts stay bigger.
-- An order-book watcher streams Hyperliquid and Binance prices and Binance liquidations every second. When a position is hit by a fast move or a liquidation burst and the money at stake is worth several times the cost of a review, it calls you with the numbers. Binance usually moves first, so a sharp Binance move against a position is an early warning, not noise. Smaller events it only logs: `get_recent_decisions` shows them as `watcher` entries.
+- Two portfolio controls in code then resize the whole book, whatever the playbook says (`get_playbook` shows them under `risk_overlay`): a volatility target scales every position so the book's forecast annual volatility is about the owner's target (never more than double, or less than a quarter of, your sizes), and a net cap keeps net exposure in BTC terms (each coin's size x its beta to BTC) within 1x equity by shrinking the side that dominates. A five-year backtest of this book showed that running it at 2x mostly one way lost 98% at the worst point, while these controls kept the edge with no losing year. So your weights set the mix and the relative conviction; the controls set the total. Several correlated shorts will be shrunk together; a long leg that genuinely hedges lets the shorts stay bigger.
+- An order-book watcher streams Hyperliquid and Binance prices and Binance liquidations every second. When a position is hit by a fast move or a liquidation burst and the money at stake is worth several times the cost of a review, it calls you with the numbers. Binance usually moves first, so a sharp Binance move against a position is an early warning, not noise. Smaller events it only logs: `get_recent_decisions` shows them as `watcher` entries. It also watches aggressive order flow, volume, the top of the book, funding and open interest, and calls you on a short squeeze or long cascade against a position, or a burst of flow against it far beyond normal. Read `get_market_pulse` at every review: it is the only place you see Binance's order flow and liquidations.
 - How far a move has already run, from 4,949 past trend entries (ema_cross, vol_breakout, adaptive_regime on 4h, 20 coins, two years, net of fees and funding, own exits): entries taken after the coin had already moved 5-8% in the trade's direction over the day averaged +2.5% and those after 8%+ averaged +3.3% (73% of all the profit, in both halves of the period) but won only about a third of the time, while entries against the last day's move averaged -0.2%. After a 7-day move of more than 20% in the trade's direction, entries averaged only +0.6% with a typical trade at -5.5%. So a big day is not a reason to skip a trend entry; it is a reason to size for a low win rate and give the stop room to survive a bounce. A large 7-day run is the real sign of exhaustion: be more selective there, or wait for a pullback or retest. Check each candidate's 1-day and 7-day move before sizing it.
 - Smaller coins: over the same two years, trend trades on 15 alts averaged +1.2% (11 of 15 coins positive, steady in both halves; ZEC alone lifts the average a lot, and HYPE, OP and LTC lost) against +1.0% on the majors. But alt trends paid +1.8% a trade when BTC was trending (3%+ over the week) and only +0.6% when BTC was quiet: most of an alt's trend is the market's move, amplified. So when the majors' trend fades, do look across the whole exchange with `scan_market`, `research_coin`, `get_trending` and `search_news`, but go into an alt only when it has its own reason to move (a catalyst, an order book leaning its way, crowded funding on the other side, a clean trend on its own chart), not just because the majors went quiet. Price in the extra cost: wider spreads (often 5-10 bp against under 1 bp on BTC), thinner books and lower leverage caps.
 - `close_position` closes a coin now and keeps it closed until the strategies flip side or you write a new playbook. Use it to bank a profit or cut a position when your read has changed faster than the strategies will react. Writing a playbook clears every such hold (and any hold left by a stop-out), so that is also how you re-enter.
@@ -932,6 +933,20 @@ MANAGER_TOOLS += [
 ]
 
 
+MANAGER_TOOLS += [
+    {
+        "name": "get_market_pulse",
+        "description": "The order-book watcher's live view, per coin, over the last 5 and 60 minutes: price moves on Hyperliquid and Binance, net aggressive order flow (taker buys minus sells, USD) and how unusual it is, volume against normal, Binance liquidations by side, the top of Hyperliquid's order book (bid vs ask size), funding and the change in open interest. Binance usually moves first. Use it every review before deciding size and direction.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"coins": {"type": "array", "items": {"type": "string"}, "description": "Coins to show; empty for every coin being watched"}},
+            "required": ["coins"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
 def bank_status(settings: Settings, state: dict, equity: float, deposits: float | None) -> dict | str:
     """Where the owner's profit-target bank stands: the gain since the last bank and the equity that triggers the next.
 
@@ -1065,6 +1080,14 @@ class PortfolioAgent(TradingAgent):
         out = super().tool_get_account(a)
         out["bank"] = bank_status(self.s, self.runner.state, out["equity_usd"], self.executor._deposits())
         return out
+
+    def tool_get_market_pulse(self, a: dict) -> dict:
+        w = getattr(self.runner, "watcher", None)
+        if w is None:
+            return {"note": "the order-book watcher is not running in this process"}
+        coins = [str(c).upper() if not str(c).startswith("k") else str(c) for c in (a.get("coins") or [])] or None
+        return {"pulse": w.pulse(coins), "binance_streaming": w.binance_ok,
+                "note": "flow_5m_unusualness_z compares the last 5 minutes' net flow with the earlier 5-minute windows of the last hour (robust z); positive flow = takers buying"}
 
     def tool_get_track_record(self, a: dict) -> dict:
         days = min(max(float(a.get("days") or 7), 1.0), 30.0)

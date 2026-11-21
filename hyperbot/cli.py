@@ -800,7 +800,7 @@ def serve(
     if s.watch and use_llm and not executor.dry_run:
         from .watcher import MarketWatcher
 
-        MarketWatcher(s, pilot, wake, console.log).start()
+        pilot.runner.watcher = MarketWatcher(s, pilot, wake, console.log).start()  # the manager reads its market pulse
 
     def loop():
         while True:

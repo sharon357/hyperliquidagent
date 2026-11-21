@@ -70,12 +70,14 @@ def cap_net_beta(weights: dict[str, float], beta: dict[str, float], cap: float) 
     return out, net, sum(w * beta.get(c, 1.0) for c, w in out.items())
 
 
-def vol_scale(weights: dict[str, float], cov: pd.DataFrame, target: float, max_scale: float, previous: float | None) -> tuple[float, float]:
-    """The scale that brings the book to `target` annual vol, limited and with a 20% band. Returns (scale, forecast vol)."""
+def vol_scale(weights: dict[str, float], cov: pd.DataFrame, target: float, max_scale: float, previous: float | None,
+              min_scale: float | None = None) -> tuple[float, float]:
+    """The scale that brings the book to `target` annual vol, within [min_scale, max_scale] (default min = 1/max)
+    and with a 20% band. Returns (scale, forecast vol)."""
     vol = portfolio_vol(weights, cov)
     if vol <= 0:
         return (previous or 1.0), vol
-    raw = min(max(target / vol, 1.0 / max_scale), max_scale)
+    raw = min(max(target / vol, min_scale if min_scale else 1.0 / max_scale), max_scale)
     if previous and abs(raw / previous - 1) < 0.2:
         return previous, vol
     return raw, vol

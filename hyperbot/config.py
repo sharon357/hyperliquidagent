@@ -78,7 +78,8 @@ class Settings:
     day_stop_pct: float = 0.0  # ... or lost this many (0 = no daily stop)
     profit_target_pct: float = 0.0  # owner's goal in percent of the account: close everything each time this much is gained since the last bank (0 = off)
     vol_target_pct: float = 40.0  # scale the whole book to this forecast annual volatility (0 = off)
-    vol_scale_max: float = 2.0  # never scale the playbook's sizes by more than this, up or down
+    vol_scale_max: float = 2.0  # never grow the playbook's sizes by more than this
+    vol_scale_min: float = 0.25  # and never shrink them below this share (very volatile books need more than halving)
     net_beta_cap: float = 1.0  # most net exposure in BTC terms, as a multiple of equity (0 = off)
     kill_switch: bool = True  # switch off a strategy whose live trades keep losing (HL_KILL_SWITCH)
     kill_min_trades: int = 15  # closed live trades needed before it can trigger
@@ -196,6 +197,7 @@ def load_settings(env_file: str | None = None) -> Settings:
         stop_cooldown_hours=max(_float("HL_STOP_COOLDOWN_HOURS", d.stop_cooldown_hours), 0.0),
         vol_target_pct=max(_float("HL_VOL_TARGET_PCT", d.vol_target_pct), 0.0),
         vol_scale_max=min(max(_float("HL_VOL_SCALE_MAX", d.vol_scale_max), 1.0), 5.0),
+        vol_scale_min=min(max(_float("HL_VOL_SCALE_MIN", d.vol_scale_min), 0.05), 1.0),
         net_beta_cap=max(_float("HL_NET_BETA_CAP", d.net_beta_cap), 0.0),
         kill_switch=_bool("HL_KILL_SWITCH", d.kill_switch),
         kill_min_trades=int(max(_float("HL_KILL_MIN_TRADES", d.kill_min_trades), 3)),
