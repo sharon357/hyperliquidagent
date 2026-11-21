@@ -36,6 +36,7 @@ import requests
 from .recorder import BINANCE_BOOK_URL, BINANCE_MARKET_URL, WS_URL, binance_symbol
 from .risk import AICostLedger, utc_now
 
+DEPTH_BPS = 50  # order-book depth is measured within this distance of the mid (0.5%)
 HISTORY_S = 3600  # seconds of one-per-second prices, flows and book readings kept per coin and venue
 ACT_PROBABILITY = 0.5  # rough chance a fast adverse move changes the manager's decision
 
@@ -51,7 +52,9 @@ class PriceBook:
         # per second: (second, (bid size - ask size) / (bid size + ask size)) at the top of Hyperliquid's book
         self.imb: dict[str, deque] = defaultdict(lambda: deque(maxlen=HISTORY_S))
         # once a minute: (time, funding per hour, open interest USD)
-        self.ctx: dict[str, deque] = defaultdict(lambda: deque(maxlen=120))
+        self.ctx: dict[str, deque] = defaultdict(lambda: deque(maxlen=300))  # 5 hours, for 4h open-interest change
+        # per second: (second, USD bid depth within DEPTH_BPS of mid, USD ask depth, spread in bp), Hyperliquid
+        self.depth: dict[str, deque] = defaultdict(lambda: deque(maxlen=HISTORY_S))
         self.lock = threading.Lock()
 
     def quote(self, venue: str, coin: str, t_ms: int, mid: float) -> None:
@@ -133,6 +136,30 @@ class PriceBook:
         med = float(np.median(hist))
         return cur / med if med > 0 else None
 
+    def book_depth(self, coin: str, t_ms: int, bid_usd: float, ask_usd: float, spread_bp: float) -> None:
+        sec = int(t_ms // 1000)
+        with self.lock:
+            q = self.depth[coin]
+            if q and q[-1][0] == sec:
+                q[-1] = (sec, bid_usd, ask_usd, spread_bp)
+            elif not q or sec > q[-1][0]:
+                q.append((sec, bid_usd, ask_usd, spread_bp))
+
+    def liquidity(self, coin: str, now: float) -> dict | None:
+        """Depth near the price and the spread now, against their medians over the stored hour."""
+        with self.lock:
+            q = list(self.depth.get(coin, ()))
+        if len(q) < 30 or now - q[-1][0] > 30:
+            return None
+        recent = [x for x in q if x[0] > now - 10] or q[-1:]
+        d_now = float(np.mean([b + a for _, b, a, _ in recent]))
+        s_now = float(np.mean([sp for *_, sp in recent]))
+        d_med = float(np.median([b + a for _, b, a, _ in q]))
+        s_med = float(np.median([sp for *_, sp in q]))
+        return {"depth_usd": d_now, "depth_vs_normal": d_now / d_med if d_med > 0 else None,
+                "spread_bp": s_now, "spread_vs_normal": s_now / s_med if s_med > 0 else None,
+                "bid_usd": float(np.mean([b for _, b, _, _ in recent])), "ask_usd": float(np.mean([a for _, _, a, _ in recent]))}
+
     def avg_imbalance(self, coin: str, window: float, now: float) -> float | None:
         with self.lock:
             q = [v for t, v in self.imb.get(coin, ()) if t > now - window]
@@ -187,6 +214,10 @@ class MarketWatcher:
         self.binance_ok: bool | None = None
         self._trend: dict[str, tuple[float, int]] = {}
         self.acted = {"day": "", "count": 0, "by_coin": {}}
+        self._bn_coin: dict[str, str] = {}
+        self._bs_coin: dict[str, str] = {}
+        self.market: dict = {}  # slow context: funding across venues, Coinbase premium, DVOL, ratios, session
+        self.ratios: dict = {}
 
     # ------------------------------------------------------------------ feeds
     def _on_hl(self, msg: dict) -> list:
@@ -199,6 +230,15 @@ class MarketWatcher:
                 bs, as_ = float(bid["sz"]), float(ask["sz"])
                 if bs + as_ > 0:
                     self.book.imbalance(d["coin"], t, (bs - as_) / (bs + as_))
+        elif msg.get("channel") == "l2Book" and isinstance(d, dict):
+            levels = d.get("levels") or [[], []]
+            if levels[0] and levels[1]:
+                bid, ask = float(levels[0][0]["px"]), float(levels[1][0]["px"])
+                mid = (bid + ask) / 2
+                lo, hi = mid * (1 - DEPTH_BPS / 1e4), mid * (1 + DEPTH_BPS / 1e4)
+                bid_usd = sum(float(x["px"]) * float(x["sz"]) for x in levels[0] if float(x["px"]) >= lo)
+                ask_usd = sum(float(x["px"]) * float(x["sz"]) for x in levels[1] if float(x["px"]) <= hi)
+                self.book.book_depth(d["coin"], int(d.get("time", time.time() * 1000)), bid_usd, ask_usd, (ask - bid) / mid * 1e4)
         elif msg.get("channel") == "trades" and isinstance(d, list):
             for x in d:
                 self.book.trade("hl", x["coin"], int(x["time"]), x["side"], float(x["px"]) * float(x["sz"]))
@@ -223,6 +263,23 @@ class MarketWatcher:
                 notional = float(o.get("ap") or o.get("p") or 0) * float(o.get("z") or o.get("q") or 0)
                 self.book.liquidation(coin, int(o.get("T") or d.get("E") or time.time() * 1000), "A" if o.get("S") == "SELL" else "B", notional)
         return []
+
+    def _on_bn_spot(self, msg: dict) -> list:
+        d = msg.get("data") or {}
+        if d.get("e") == "aggTrade":
+            coin = self._bs_coin.get(d.get("s"))
+            if coin:
+                self.book.trade("bs", coin, int(d["T"]), "A" if d.get("m") else "B", float(d["p"]) * float(d["q"]))
+        return []
+
+    def _binance_spot_symbols(self, coins: list[str]) -> list[str]:
+        try:
+            r = requests.get("https://api.binance.com/api/v3/exchangeInfo", params={"permissions": "SPOT"}, timeout=20)
+            r.raise_for_status()
+            live = {x["symbol"] for x in r.json().get("symbols", []) if x.get("status") == "TRADING"}
+        except Exception:
+            return []
+        return [c.upper() + "USDT" for c in coins if c.upper() + "USDT" in live]
 
     def _binance_symbols(self, coins: list[str]) -> list[str]:
         """Binance symbols that exist for these coins; [] when Binance cannot be reached from here."""
@@ -255,8 +312,9 @@ class MarketWatcher:
             coins = self._watch_list()
             self.coins = coins
             self._bn_coin = {}
+            self._bs_coin = {}
             local_stop = threading.Event()
-            hl_subs = [{"method": "subscribe", "subscription": {"type": t, "coin": c}} for c in coins for t in ("bbo", "trades")]
+            hl_subs = [{"method": "subscribe", "subscription": {"type": t, "coin": c}} for c in coins for t in ("bbo", "trades", "l2Book")]
             jobs = [("watch-hyperliquid", WS_URL, hl_subs, self._on_hl, {"method": "ping"})]
             if self.binance:
                 syms = self._binance_symbols(coins)
@@ -265,6 +323,10 @@ class MarketWatcher:
                     low = [x.lower() for x in syms]
                     jobs.append(("watch-binance-book", BINANCE_BOOK_URL + "/".join(f"{x}@bookTicker" for x in low), [], self._on_bn, None))
                     jobs.append(("watch-binance-flow", BINANCE_MARKET_URL + "/".join(f"{x}@forceOrder/{x}@aggTrade" for x in low), [], self._on_bn, None))
+                spot = self._binance_spot_symbols(coins)
+                self._bs_coin = {c.upper() + "USDT": c for c in coins if c.upper() + "USDT" in spot}
+                if spot:
+                    jobs.append(("watch-binance-spot", "wss://stream.binance.com:9443/stream?streams=" + "/".join(f"{x.lower()}@aggTrade" for x in spot), [], self._on_bn_spot, None))
             sink = _Discard()
             threads = [threading.Thread(target=_stream, args=(n, u, o, h, sink, lambda m: None, local_stop, p), daemon=True, name=n) for n, u, o, h, p in jobs]
             for t in threads:
@@ -367,6 +429,18 @@ class MarketWatcher:
                                 f"({abs(z):.0f}x its usual spread), against our {'long' if side > 0 else 'short'}",
                     })
                     break
+            # Liquidity hole: depth near the price has collapsed and the spread has blown out (market makers
+            # pulling quotes), the condition in which stops fill far from their level.
+            liq_state = self.book.liquidity(coin, now)
+            if liq_state and liq_state["depth_vs_normal"] is not None and liq_state["depth_vs_normal"] < 0.3 and (liq_state["spread_vs_normal"] or 0) > 3:
+                usual = self.book.usual_move("hl", coin, 300) or 0.003
+                out.append({
+                    "kind": "liquidity_hole", "coin": coin, "depth_vs_normal": round(liq_state["depth_vs_normal"], 2),
+                    "spread_vs_normal": round(liq_state["spread_vs_normal"], 1), "position_usd": round(pos.notional, 2),
+                    "at_stake_usd": round(notional * max(2 * usual, 0.005) * ACT_PROBABILITY, 2),
+                    "what": f"{coin}: Hyperliquid depth within 0.5% is {liq_state['depth_vs_normal']:.0%} of normal and the spread "
+                            f"{liq_state['spread_vs_normal']:.1f}x normal: liquidity is vanishing, stops may fill badly",
+                })
             burst = self.book.liquidated(coin, hurt, w, now)
             if burst >= 250_000:
                 # A cascade on the big venue tends to carry on for a while; assume it could cost half a percent.
@@ -472,20 +546,62 @@ class MarketWatcher:
         return best
 
     def _poll_context(self) -> None:
-        """Funding and open interest for the watched coins, once a minute (one request for all coins)."""
+        """Once a minute: Hyperliquid funding and open interest, funding on HL / Binance / Bybit, the Coinbase
+        premium and Deribit DVOL. Every 15 minutes: Binance long/short ratios. Each source fails on its own."""
+        from . import context as cx
         from .data import HLData
 
         data = HLData()
+        last_ratios = 0.0
         while not self.stop.is_set():
+            now = time.time()
             try:
                 ctxs = data.asset_contexts()
-                now = time.time()
                 for c in self.coins:
                     x = ctxs.get(c)
                     if x:
                         self.book.context(c, now, float(x.get("funding_hourly") or 0.0), float(x.get("open_interest_usd") or 0.0))
             except Exception:
                 pass
+            market = dict(self.market)
+            try:
+                pf = cx.predicted_fundings()
+                market["funding_by_venue_annual_pct"] = {c: pf[c] for c in self.coins if c in pf}
+            except Exception:
+                pass
+            prem = {}
+            for coin, product in (("BTC", "BTC-USD"), ("ETH", "ETH-USD")):
+                try:
+                    bn = self.book.px.get(("bn", coin))
+                    ref = bn[-1][1] if bn else cx.binance_spot_mid(coin + "USDT")
+                    prem[coin] = round(cx.coinbase_premium_bp(cx.coinbase_mid(product), ref), 1)
+                except Exception:
+                    pass
+            if prem:
+                market["coinbase_premium_bp"] = prem
+            vols = {}
+            for cur in ("BTC", "ETH"):
+                try:
+                    v = cx.dvol(cur)
+                    if v:
+                        vols[cur] = {"dvol": round(v[0], 1), "change_1h": round(v[1], 1)}
+                except Exception:
+                    pass
+            if vols:
+                market["deribit_dvol"] = vols
+            market["clock"] = cx.session()
+            market["updated"] = utc_now().isoformat(timespec="seconds")
+            self.market = market
+            if now - last_ratios > 900 and self._bn_coin:
+                last_ratios = now
+                ratios = {}
+                for sym, coin in list(self._bn_coin.items()):
+                    r = cx.binance_ratios(sym)
+                    if r:
+                        ratios[coin] = r
+                    if self.stop.wait(0.3):
+                        return
+                self.ratios = ratios
             self.stop.wait(60)
 
     def pulse(self, coins: list[str] | None = None, now: float | None = None) -> dict:
@@ -516,6 +632,24 @@ class MarketWatcher:
                     ("longs_liquidated_60m_usd", "A", 3600), ("shorts_liquidated_60m_usd", "B", 3600))}
             if any(liq.values()):
                 row["binance_liquidations"] = liq
+            sb5, ss5 = self.book.flows("bs", c, 300, now)
+            fb5, fs5 = self.book.flows("bn", c, 300, now)
+            if sb5 + ss5 > 0:
+                row["binance_spot"] = {
+                    "net_aggressive_flow_5m_usd": round(sb5 - ss5),
+                    "spot_share_of_volume_5m": round((sb5 + ss5) / (sb5 + ss5 + fb5 + fs5), 2) if (fb5 + fs5) else None,
+                }
+            liqd = self.book.liquidity(c, now)
+            if liqd:
+                row["hl_liquidity"] = {
+                    "depth_within_0.5pct_usd": round(liqd["depth_usd"]), "depth_vs_normal": None if liqd["depth_vs_normal"] is None else round(liqd["depth_vs_normal"], 2),
+                    "spread_bp": round(liqd["spread_bp"], 2), "spread_vs_normal": None if liqd["spread_vs_normal"] is None else round(liqd["spread_vs_normal"], 2),
+                }
+            if c in self.ratios:
+                row["binance_positioning_7d_percentile"] = self.ratios[c]
+            fv = (self.market.get("funding_by_venue_annual_pct") or {}).get(c)
+            if fv:
+                row["funding_by_venue_annual_pct"] = fv
             imb = self.book.avg_imbalance(c, 60, now)
             if imb is not None:
                 row["hl_top_of_book_imbalance_60s"] = round(imb, 2)  # +1 all bids, -1 all asks
@@ -527,9 +661,16 @@ class MarketWatcher:
                 row["funding_annual_pct"] = round(last[1] * 24 * 365 * 100, 1)
                 if old[2] > 0:
                     row["open_interest_change_60m_pct"] = round((last[2] / old[2] - 1) * 100, 1)
+                old4 = next((x for x in cx if x[0] >= last[0] - 4 * 3600), cx[0])
+                if old4[2] > 0 and last[0] - old4[0] > 3 * 3600:
+                    row["open_interest_change_4h_pct"] = round((last[2] / old4[2] - 1) * 100, 1)
             if row:
                 out[c] = row
         return out
+
+    def market_context(self) -> dict:
+        m = {k: v for k, v in self.market.items() if k != "funding_by_venue_annual_pct"}
+        return m
 
     def run(self) -> None:
         threading.Thread(target=self._run_streams, daemon=True, name="watcher-streams").start()

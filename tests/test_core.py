@@ -1245,6 +1245,48 @@ def test_vol_target_can_cut_a_very_volatile_book_to_a_quarter():
     assert vol_scale({"X": 1.0}, cov, 0.40, 2.0, None)[0] == 0.5  # without a floor setting: halving at most
 
 
+def test_watcher_spots_a_liquidity_hole_on_a_held_coin(tmp_path):
+    w, journal = _watcher(tmp_path, {"BTC": Position("BTC", 50.0, 100.0, 100.0)})
+    w._equity = 1000.0
+    start = 1_000_000
+    for i in range(600):  # ten normal minutes: $2M within 0.5%, 1 bp spread
+        w.book.book_depth("BTC", (start + i) * 1000, 1_000_000, 1_000_000, 1.0)
+        w.book.quote("hl", "BTC", (start + i) * 1000, 100.0)
+    now = start + 600
+    for k in range(15):  # depth collapses to 10%, spread 6x
+        w.book.book_depth("BTC", (now + k) * 1000, 100_000, 100_000, 6.0)
+        w.book.quote("hl", "BTC", (now + k) * 1000, 100.0)
+    ev = [e for e in w.events(now + 14) if e["kind"] == "liquidity_hole"]
+    assert ev and ev[0]["depth_vs_normal"] < 0.3 and ev[0]["spread_vs_normal"] > 3
+    pulse = w.pulse(["BTC"], now + 14)["BTC"]
+    assert pulse["hl_liquidity"]["depth_vs_normal"] < 0.3
+
+
+def test_market_pulse_shows_spot_share_and_context(tmp_path):
+    w, _ = _watcher(tmp_path, {})
+    t = 2_000_000
+    w.book.quote("bn", "ETH", t * 1000, 10.0)
+    w.book.trade("bn", "ETH", t * 1000, "B", 300_000.0)  # perp taker buying
+    w.book.trade("bs", "ETH", t * 1000, "A", 100_000.0)  # spot taker selling
+    w.market = {"coinbase_premium_bp": {"BTC": -16.0}, "funding_by_venue_annual_pct": {"ETH": {"hl": 9.0, "binance": 1.0}}}
+    row = w.pulse(["ETH"], t + 1)["ETH"]
+    assert row["binance_spot"]["net_aggressive_flow_5m_usd"] == -100_000 and row["binance_spot"]["spot_share_of_volume_5m"] == 0.25
+    assert row["funding_by_venue_annual_pct"] == {"hl": 9.0, "binance": 1.0}
+    assert w.market_context() == {"coinbase_premium_bp": {"BTC": -16.0}}
+
+
+def test_context_helpers():
+    from datetime import datetime, timezone
+
+    from hyperbot import context as cx
+
+    assert cx.coinbase_premium_bp(99.9, 100.0) == pytest.approx(-10.0)
+    assert cx.percentile_of_last([1.0] * 9 + [5.0]) == 100 and cx.percentile_of_last([1.0, 2.0]) is None
+    assert cx.session(datetime(2026, 11, 23, 15, 0, tzinfo=timezone.utc))["session"] == "US cash hours"  # a Monday
+    assert cx.session(datetime(2026, 11, 21, 15, 0, tzinfo=timezone.utc))["session"] == "weekend"
+    assert cx.session(datetime(2026, 11, 23, 6, 30, tzinfo=timezone.utc))["minutes_to_binance_funding"] == 90
+
+
 def test_ai_cost_uses_off_peak_prices():
     from datetime import datetime, timezone
 

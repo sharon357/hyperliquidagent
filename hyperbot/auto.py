@@ -936,7 +936,7 @@ MANAGER_TOOLS += [
 MANAGER_TOOLS += [
     {
         "name": "get_market_pulse",
-        "description": "The order-book watcher's live view, per coin, over the last 5 and 60 minutes: price moves on Hyperliquid and Binance, net aggressive order flow (taker buys minus sells, USD) and how unusual it is, volume against normal, Binance liquidations by side, the top of Hyperliquid's order book (bid vs ask size), funding and the change in open interest. Binance usually moves first. Use it every review before deciding size and direction.",
+        "description": "The order-book watcher's live view. Per coin, over the last 5 and 60 minutes: price moves on Hyperliquid and Binance, net aggressive order flow (taker buys minus sells, USD) and how unusual it is, volume against normal, Binance spot flow and spot's share of volume (perp-only rallies are fragile), Binance liquidations by side, Hyperliquid depth within 0.5% and the spread against normal (liquidity vanishing), top-of-book imbalance, funding on Hyperliquid / Binance / Bybit, open-interest change over 1h and 4h, and Binance long/short ratios as 7-day percentiles. Market-wide: Coinbase premium (US spot demand), Deribit DVOL implied volatility and its 1h change, the trading session and time to Binance's funding settlement. Mostly risk and crowding context, not directional signals: Binance usually moves first. Use it every review before deciding size and direction.",
         "input_schema": {
             "type": "object",
             "properties": {"coins": {"type": "array", "items": {"type": "string"}, "description": "Coins to show; empty for every coin being watched"}},
@@ -1086,7 +1086,7 @@ class PortfolioAgent(TradingAgent):
         if w is None:
             return {"note": "the order-book watcher is not running in this process"}
         coins = [str(c).upper() if not str(c).startswith("k") else str(c) for c in (a.get("coins") or [])] or None
-        return {"pulse": w.pulse(coins), "binance_streaming": w.binance_ok,
+        return {"pulse": w.pulse(coins), "market": w.market_context(), "binance_streaming": w.binance_ok,
                 "note": "flow_5m_unusualness_z compares the last 5 minutes' net flow with the earlier 5-minute windows of the last hour (robust z); positive flow = takers buying"}
 
     def tool_get_track_record(self, a: dict) -> dict:
