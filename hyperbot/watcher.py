@@ -671,7 +671,9 @@ class MarketWatcher:
             # account (routine BTC liquidation bursts on a small position are not worth waking the manager for).
             floor = self.s.watch_min_stake_pct / 100 * float(getattr(self, "_equity", 0.0) or 0.0)
             if ev.get("always_review"):
-                worth = ev["kind"] != "winner" or ev["at_stake_usd"] >= floor  # a $0.26 winner is not worth a review
+                # Always worth it, winners included: a sprint is sized from its own stop, not from the base position,
+                # so even a small winning position can carry a full-size press (each is reported once).
+                worth = True
             else:
                 worth = not log_only and ev["at_stake_usd"] >= max(self.s.watch_value_ratio * cost, floor)
             affordable = self.spent["usd"] + cost <= self.s.watch_budget_usd

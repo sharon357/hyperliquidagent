@@ -1723,6 +1723,15 @@ def test_audit5_a_watcher_cut_gives_back_the_base_stop(stack, monkeypatch):
     assert broker.get_protection("BTC")["stop_px"] < 99.0  # and it stays off
 
 
+def test_watcher_reports_a_small_winner_since_a_sprint_does_not_depend_on_its_size(tmp_path):
+    # a $57 short 4% in profit ($2.3) on a $500 account: under the 0.5%-of-equity stake floor, still a winner to report
+    w, journal = _watcher(tmp_path, {"PONS": Position("PONS", -600.0, 0.0924, 0.0924)})
+    w._equity = 500.0
+    now = _feed(w, "hl", "PONS", [0.0924] * 5 + [0.0887])
+    ev = w.decide(now)
+    assert ev and ev["kind"] == "winner" and ev["coin"] == "PONS"
+
+
 def test_ai_cost_uses_off_peak_prices():
     from datetime import datetime, timezone
 
