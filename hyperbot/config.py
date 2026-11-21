@@ -66,7 +66,7 @@ class Settings:
     min_order_usd: float = 10.0
     default_stop_loss_pct: float = 3.0
     max_stop_loss_pct: float = 10.0
-    rebalance_band: float = 0.10  # ignore resizes smaller than 10 % of the position
+    rebalance_band: float = 0.20  # ignore resizes smaller than 20 % of the position (HL_REBALANCE_BAND)
     require_stop: bool = True  # every position must carry a stop-loss
     bank_fraction: float = 0.5  # share of every position closed when the profit target is hit (1 = close everything)
     day_intervals: list[str] = field(default_factory=list)  # candle sizes that make up the day-trading sleeve, e.g. ['15m']

@@ -208,6 +208,35 @@ def stack(tmp_path):
     return s, data, broker, ex
 
 
+def test_no_trade_band_skips_small_resizes_and_counts_the_fees_saved(stack):
+    s, data, broker, ex = stack
+    s.taker_fee, s.slippage_bps = 0.00045, 1.0
+    assert s.rebalance_band == 0.20
+    ex.set_target("BTC", 5000, stop_loss_pct=2)
+    assert ex.set_target("BTC", 5900, stop_loss_pct=2, refresh_protection=False)["status"] == "hold"  # +18%: inside the band
+    assert ex.set_target("BTC", 5900, stop_loss_pct=2, refresh_protection=False)["status"] == "hold"  # same target again
+    st = ex.risk.state
+    assert st["band_skips"] == 1  # one decision, counted once however often it is re-checked
+    assert st["band_fees_saved_usd"] == pytest.approx(900 * 0.00055)
+    assert "fees saved so far $0.49" in ex.risk.limits()["rebalance_band"]  # 900 x 5.5 bp
+    assert ex.set_target("BTC", 6500, stop_loss_pct=2)["status"] == "executed"  # +30%: outside, trades
+    assert ex.journal.tail(5, kind="band_skip")[0]["skipped_usd"] == pytest.approx(900)
+
+
+def test_manager_cannot_see_or_use_the_limits_tool_when_the_owner_fixed_them(stack):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    s.ai_sets_limits = False
+    agent = auto.PortfolioAgent(s, ex, data, client=object(), runner=auto.PortfolioRunner(s, ex))
+    assert "set_risk_limits" not in {t["name"] for t in agent.tool_defs}
+    assert "error" in agent.tool_set_risk_limits({"max_leverage": 20, "rationale": "x"})
+    assert ex.risk.limits()["limits_set_by"].startswith("the owner")
+    s.ai_sets_limits = True
+    agent2 = auto.PortfolioAgent(s, ex, data, client=object(), runner=auto.PortfolioRunner(s, ex))
+    assert "set_risk_limits" in {t["name"] for t in agent2.tool_defs}
+
+
 def test_executor_opens_resizes_flips_and_closes(stack):
     s, data, broker, ex = stack
     r = ex.set_target("BTC", 5000, stop_loss_pct=2)
@@ -704,6 +733,23 @@ def test_recorder_compacts_messages_and_writes_hourly_files(tmp_path):
     assert len(files) == 2
     back = list(recorder.read_records(files))
     assert [r["ch"] for r in back] == ["book", "trade", "gap"]
+
+
+def test_recorder_exports_parquet_by_channel_coin_and_day(tmp_path):
+    pytest.importorskip("pyarrow")
+    from hyperbot import recorder
+
+    w = recorder.HourlyWriter(tmp_path / "raw")
+    t0 = 1763650000000  # 2025-11-20, long past: never "the current hour"
+    w.write({"t": t0, "rt": t0, "ch": "bbo", "c": "BTC", "b": [100.0, 1.0, 2], "a": [101.0, 2.0, 1]})
+    w.write({"t": t0 + 1, "rt": t0 + 1, "ch": "trade", "c": "BTC", "s": "B", "px": 101.0, "sz": 0.5, "id": 1})
+    w.write({"t": t0 + 2, "rt": t0 + 2, "ch": "l2s", "c": "ETH", "b": [[10.0, 1.0, 1]], "a": [[11.0, 1.0, 1]]})
+    w.close()
+    assert recorder.export_parquet(tmp_path / "raw", tmp_path / "pq", log=lambda m: None) == 3
+    bbo = pd.read_parquet(next((tmp_path / "pq" / "bbo" / "coin=BTC").rglob("data.parquet")))
+    assert bbo.loc[0, "b_px"] == 100.0 and bbo.loc[0, "a_sz"] == 2.0
+    l2 = pd.read_parquet(next((tmp_path / "pq" / "l2s" / "coin=ETH").rglob("data.parquet")))
+    assert json.loads(l2.loc[0, "b"]) == [[10.0, 1.0, 1]]
 
 
 def test_recorder_subscribes_to_book_and_trades():
@@ -1247,6 +1293,7 @@ def test_trailing_can_be_switched_off_and_works_for_shorts(stack, monkeypatch):
     s, data, broker, ex = stack
     monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
     monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(-1.0))
+    s.rebalance_band = 0.10  # the scenario below relies on the resize after a 10% move
     runner = auto.PortfolioRunner(s, ex)
     off, _ = auto.make_playbook(s, None, [{"coin": "BTC", "interval": "4h", "strategy": "hold_short", "weight": 0.5, "stop_loss_pct": 5, "take_profit_pct": 0}])  # trailing is off unless asked for
     runner.step(off)

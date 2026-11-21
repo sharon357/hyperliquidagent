@@ -708,6 +708,18 @@ def record(
         console.log("stopped")
 
 
+@app.command("export-book")
+def export_book(
+    src: Path = typer.Option(Path("data/book"), "--src", help="Folder the recorder writes to"),
+    dst: Path = typer.Option(Path("data/book_parquet"), "--dst", help="Where to write Parquet"),
+):
+    """Convert recorded order-book files to Parquet, partitioned by channel, coin and day (needs pyarrow)."""
+    from .recorder import export_parquet
+
+    n = export_parquet(src, dst, log=console.log)
+    console.print(f"wrote {n} Parquet files under {dst}")
+
+
 @app.command()
 def api(
     host: str = typer.Option("127.0.0.1", "--host", help="Use 0.0.0.0 to accept remote connections (needs HL_API_TOKEN)"),

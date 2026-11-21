@@ -337,7 +337,8 @@ class RiskManager:
                 if s.max_trail_pct > 0
                 else "none"
             ),
-            "limits_set_by": "the AI manager, inside fixed outer bounds" if s.ai_sets_limits else "the owner",
+            "limits_set_by": "the AI manager, inside fixed outer bounds" if s.ai_sets_limits else "the owner (fixed: the AI manager cannot change them)",
+            "rebalance_band": f"resizes smaller than {s.rebalance_band:.0%} of the position are skipped; fees saved so far ${float(self.state.get('band_fees_saved_usd', 0.0)):.2f} over {int(self.state.get('band_skips', 0))} skips",
             "autopilot_exposure_multiplier": s.exposure_multiplier,
         }
 
@@ -389,6 +390,21 @@ class Executor:
         self.risk = risk
         self.journal = journal
         self.dry_run = dry_run
+
+    def _note_band_skip(self, coin: str, target: float, delta: float) -> None:
+        """Count the fees a skipped resize saved (inside the no-trade band). Each new target counts once,
+        not every tick it is re-checked."""
+        seen = self.__dict__.setdefault("_band_seen", {})
+        key = round(target, 0)
+        if seen.get(coin) == key:
+            return
+        seen[coin] = key
+        saved = abs(delta) * (self.s.taker_fee + self.s.slippage_bps / 1e4)
+        st = self.risk.state
+        st["band_skips"] = int(st.get("band_skips", 0)) + 1
+        st["band_fees_saved_usd"] = round(float(st.get("band_fees_saved_usd", 0.0)) + saved, 4)
+        self.risk._save()
+        self.journal.write("band_skip", coin=coin, target_usd=round(target, 2), skipped_usd=round(delta, 2), fee_saved_usd=round(saved, 4), band=self.s.rebalance_band)
 
     def _deposits(self) -> float | None:
         return getattr(self.broker, "net_deposits", lambda: None)()
@@ -458,6 +474,8 @@ class Executor:
         flip = cur != 0 and target != 0 and (cur > 0) != (target > 0)
         small = abs(delta) < max(s.min_order_usd, s.rebalance_band * abs(cur))
         trade_needed = target == 0 and cur != 0 or flip or not small
+        if not trade_needed and cur != 0 and abs(delta) >= s.min_order_usd:
+            self._note_band_skip(coin, target, delta)
         if target == 0 and cur == 0:
             result.update(status="noop", detail="already flat")
             return result

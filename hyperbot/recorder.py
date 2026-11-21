@@ -265,14 +265,59 @@ def record(coins: list[str], out_dir: Path, levels: int = 20, url: str = WS_URL,
         writer.close()
 
 
+def _flat(rec: dict) -> dict:
+    """One record as flat columns: best-price pairs split out, book levels kept as JSON text."""
+    out = {k: v for k, v in rec.items() if k not in ("b", "a", "l", "r")}
+    ch = rec.get("ch")
+    if ch in ("bbo", "bn_bbo"):
+        for side in ("b", "a"):
+            lv = rec.get(side) or [None, None]
+            out[f"{side}_px"], out[f"{side}_sz"] = (lv[0], lv[1]) if lv else (None, None)
+    else:
+        for k in ("b", "a", "l", "r"):
+            if k in rec:
+                out[k] = json.dumps(rec[k], separators=(",", ":"))
+    return out
+
+
+def export_parquet(src: Path, dst: Path, log: Callable[[str], None] = print) -> int:
+    """Convert recorded hourly files into Parquet, one file per channel, coin and UTC day:
+    ``<dst>/<channel>/coin=<coin>/date=<YYYYMMDD>/data.parquet``. The current hour's file is skipped
+    (still being written). Returns the number of files written. Needs pyarrow."""
+    import pandas as pd
+
+    now_key = datetime.now(timezone.utc).strftime("%Y%m%d/%H")
+    written = 0
+    for day in sorted(p for p in Path(src).iterdir() if p.is_dir() and p.name.isdigit()):
+        files = [f for f in sorted(day.glob("*.jsonl.gz")) if f"{day.name}/{f.name[:2]}" != now_key]
+        if not files:
+            continue
+        groups: dict[tuple[str, str], list[dict]] = {}
+        for rec in read_records(files):
+            groups.setdefault((rec.get("ch", "?"), rec.get("c") or "_all"), []).append(_flat(rec))
+        for (ch, coin), rows in groups.items():
+            out = Path(dst) / ch / f"coin={coin}" / f"date={day.name}" / "data.parquet"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame(rows).sort_values("t").to_parquet(out, index=False)
+            written += 1
+        log(f"{day.name}: {sum(len(r) for r in groups.values()):,} records -> {len(groups)} files")
+    return written
+
+
 def read_records(paths) -> "iter[dict]":
-    """Iterate the records in one or more recorded files, in file order."""
+    """Iterate the records in one or more recorded files, in file order.
+
+    A file cut short (the recorder killed mid-write) yields everything up to the damage and then stops.
+    """
     for p in sorted(Path(x) for x in paths):
-        with gzip.open(p, "rt", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line:
-                    try:
-                        yield json.loads(line)
-                    except json.JSONDecodeError:
-                        continue  # a line cut short by a crash
+        try:
+            with gzip.open(p, "rt", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if line:
+                        try:
+                            yield json.loads(line)
+                        except json.JSONDecodeError:
+                            continue  # a line cut short by a crash
+        except (EOFError, OSError, zlib.error):
+            continue  # truncated or damaged gzip: keep what was read

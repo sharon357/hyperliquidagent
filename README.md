@@ -214,7 +214,15 @@ Why these rules: 60 days of Binance 1-minute data on 8 coins, fees and slippage 
 
 The `review_now` operation (API and MCP) asks the AI for a review at the next tick, at most once every 10 minutes.
 
-`hyperbot record` saves the same feeds (Hyperliquid best bid/ask, 20-level depth diffs and trades; Binance best bid/ask, top 5 levels, trades, liquidations and mark/index/funding) to hourly gzip files for research. It needs no key and places no orders.
+### Order-book recorder
+
+`hyperbot record` saves the same feeds for research: Hyperliquid best bid/ask (every block, about 70 ms), 20-level depth (snapshot plus diffs about every 0.5 s) and trades; Binance USDT-M futures best bid/ask (sampled every 100 ms), top 5 levels, trades, liquidations and mark/index/funding once a second. It needs no key and places no orders. Wallet addresses in the trade feed are dropped.
+
+- Output: one gzip JSON-lines file per UTC hour, `data/book/<YYYYMMDD>/<HH>.jsonl.gz`, about 0.6 GB a day for 8 coins. The record formats are documented at the top of `hyperbot/recorder.py`. A `gap` record marks every reconnect.
+- `--coins` picks the coins (default BTC, ETH, SOL, HYPE, XRP, DOGE, SUI, ZEC), `--no-binance` skips Binance (it blocks US IP addresses).
+- `hyperbot export-book --dst data/book_parquet` converts the finished hours to Parquet, partitioned as `<channel>/coin=<coin>/date=<YYYYMMDD>/data.parquet` (needs `pip install pyarrow`). Best bid/ask comes out as `b_px, b_sz, a_px, a_sz` columns; depth levels are kept as JSON text.
+- Run it on an always-on, cheap CPU machine. It uses about 5 MB of memory and a few percent of one core. A file cut short by a crash is read up to the damage.
+- Historical Binance order-book data (for example from Tardis.dev) is a paid service and is not used.
 
 ## Strategies from the best Hyperliquid wallets
 
