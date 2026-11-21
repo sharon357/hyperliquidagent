@@ -92,7 +92,7 @@ def test_runner_loads_research_history(tmp_path, monkeypatch):
 
     seen = []
     monkeypatch.setattr(auto, "load_history", lambda coin, interval, days, d: seen.append(days) or make_df())
-    s = Settings(data_dir=tmp_path, state_dir=tmp_path, research_days=180.0)
+    s = Settings(data_dir=tmp_path, state_dir=tmp_path, research_days=180.0, research_intervals=["15m", "1h", "4h"])
     auto.PortfolioRunner(s, None).targets({"allocations": [{"coin": "BTC", "interval": "15m", "strategy": "vol_breakout", "params": {}, "weight": 1.0, "stop_loss_pct": 3.0}]})
     assert seen and seen[0] >= 180.0
 
@@ -468,6 +468,18 @@ def test_owner_can_ask_for_a_review_through_the_api(stack, monkeypatch):
     svc.call("review_now", {})
     pilot.tick()
     assert len(asked()) == 2
+
+
+def test_runner_ignores_legs_on_a_timeframe_that_was_switched_off(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    s.research_intervals = ["1h", "4h"]  # the 15m day sleeve is off
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    leg = {"coin": "BTC", "strategy": "x", "params": {}, "weight": 0.5, "stop_loss_pct": 3.0}
+    targets = auto.PortfolioRunner(s, ex).targets({"allocations": [{**leg, "interval": "15m"}, {**leg, "coin": "ETH", "interval": "4h"}]})
+    assert "BTC" not in targets and targets["ETH"]["fraction"] == pytest.approx(0.5)
 
 
 def test_stop_out_cooldown_survives_a_new_playbook(stack, monkeypatch):

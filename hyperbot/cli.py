@@ -770,7 +770,18 @@ def serve(
         console.print("[red]Refusing to listen on a public address without HL_API_TOKEN set.[/red]")
         raise typer.Exit(2)
     _banner(s, False)
-    _, executor = _stack(s, False, live)
+    # Hyperliquid's API has short outages (HTTP 5xx, timeouts). Starting during one used to crash the
+    # process; wait it out instead. Positions keep their exchange-side stops meanwhile.
+    for attempt in range(1, 31):
+        try:
+            _, executor = _stack(s, False, live)
+            break
+        except Exception as e:
+            wait_s = min(5 * attempt, 60)
+            console.print(f"[yellow]start-up attempt {attempt} failed ({type(e).__name__}: {str(e)[:120]}); retrying in {wait_s}s[/yellow]")
+            time.sleep(wait_s)
+    else:
+        raise typer.Exit(1)
     use_llm = not no_llm and bool(s.llm_api_key)
     if not use_llm:
         console.print("Strategies are picked by the built-in rule (no LLM key, or --no-llm).")

@@ -453,6 +453,8 @@ class PortfolioRunner:
         out: dict[str, dict] = {}
         day_off = bool(self.s.day_intervals) and bool(self._day_state()["done"])
         for a in playbook.get("allocations", []):
+            if a.get("interval") not in self.s.research_intervals:
+                continue  # a timeframe that has been switched off (e.g. the 15m day sleeve) since the playbook was written
             # The same history research scored the strategy on. 800 bars was too short for rules with
             # multi-day lookbacks on fast candles (a 20-day breakout on 15m needs 1,920 bars), which then
             # never fired live, and path-dependent rules drifted away from their backtested signal.
