@@ -1485,6 +1485,57 @@ def test_manager_chooses_its_risk_target_inside_the_owner_range(stack, monkeypat
     assert runner.vol_target_pct() == 0.0  # the owner can still switch the control off
 
 
+def test_sprint_presses_only_a_winning_trade_sized_by_its_stop(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    s.core_coins, s.max_position_pct = ["BTC"], 1000.0
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    runner = auto.PortfolioRunner(s, ex)
+    pb = {"allocations": [
+        {"coin": "BTC", "interval": "4h", "strategy": "x", "params": {}, "weight": 0.5, "stop_loss_pct": 5.0},
+        {"coin": "BTC", "interval": "1h", "strategy": "y", "params": {}, "weight": 0.1, "stop_loss_pct": 0.5, "sprint": True},
+    ]}
+    flat = runner.targets(pb, positions={})
+    assert flat["BTC"]["fraction"] == pytest.approx(0.5) and not flat["BTC"].get("sprint")  # no position yet: no press
+    losing = {"BTC": Position("BTC", 50.0, 100.0, 99.5)}
+    assert not runner.targets(pb, positions=losing)["BTC"].get("sprint")  # never on a losing trade
+    winning = {"BTC": Position("BTC", 50.0, 100.0, 101.5)}  # +1.5%
+    t = runner.targets(pb, positions=winning)["BTC"]
+    assert t["sprint"] and t["fraction"] == pytest.approx(0.5 + 3.0 / 0.5)  # 3% of equity at a 0.5% stop = 6x on top
+    assert t["stop_loss_pct"] == 0.5  # the whole coin takes the tight stop
+    runner.state["sprints"]["BTC|1h|y"]["since"] -= 25 * 3600  # 25 hours later
+    assert not runner.targets(pb, positions=winning)["BTC"].get("sprint")  # the press has ended
+
+
+def test_sprints_together_risk_at_most_the_total(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    s.core_coins, s.max_position_pct, s.coins = ["BTC", "ETH", "SOL", "DOGE"], 1000.0, ["BTC", "ETH", "SOL", "DOGE"]
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    runner = auto.PortfolioRunner(s, ex)
+    coins = ["BTC", "ETH", "SOL", "DOGE"]
+    pb = {"allocations": [{"coin": c, "interval": "1h", "strategy": "y", "params": {}, "weight": 0.1, "stop_loss_pct": 1.0, "sprint": True} for c in coins]}
+    pos = {c: Position(c, 10.0, 100.0, 102.0) for c in coins}
+    t = runner.targets(pb, positions=pos)
+    risk = sum(abs(t[c]["fraction"]) * 1.0 for c in coins)  # fraction x stop% = % of equity at risk
+    assert risk == pytest.approx(s.sprint_total_risk_pct)  # four sprints at 3% each scaled down to 9% in all
+
+
+def test_bank_counts_from_the_start_of_each_day(stack):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    s.profit_target_pct = 3.0
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    pilot.runner.state.update(bank_ref=300.0, bank_day="2000-01-01")  # an old reference from another day
+    assert pilot._bank(10_000.0, 100.0) == ""  # the first look today only resets the reference
+    assert pilot.runner.state["bank_ref"] == 100.0 and pilot.runner.state["bank_day"] == auto.utc_now().strftime("%Y-%m-%d")
+
+
 def test_ai_cost_uses_off_peak_prices():
     from datetime import datetime, timezone
 

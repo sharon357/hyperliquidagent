@@ -83,6 +83,14 @@ class Settings:
     vol_scale_max: float = 2.0  # never grow the playbook's sizes by more than this
     vol_scale_min: float = 0.25  # and never shrink them below this share (very volatile books need more than halving)
     net_beta_cap: float = 1.0  # most net exposure in BTC terms, as a multiple of equity (0 = off)
+    # Sprint legs: short-term leverage on trades that are already winning, sized by the risk to their stop.
+    sprint: bool = True
+    sprint_risk_pct: float = 3.0  # each sprint loses at most this share of equity if its stop is hit
+    sprint_total_risk_pct: float = 9.0  # all sprints together (three at 3%)
+    sprint_max_stop_pct: float = 3.0  # a sprint's stop must be at least this tight
+    sprint_min_profit_pct: float = 1.0  # only on a same-side position already this far in profit
+    sprint_max_hours: float = 24.0
+    bank_daily_reset: bool = True  # the profit-target bank counts from the start of each UTC day
     kill_switch: bool = True  # switch off a strategy whose live trades keep losing (HL_KILL_SWITCH)
     kill_min_trades: int = 15  # closed live trades needed before it can trigger
     kill_lookback_days: float = 14.0  # live record it judges
@@ -203,6 +211,13 @@ def load_settings(env_file: str | None = None) -> Settings:
         vol_scale_max=min(max(_float("HL_VOL_SCALE_MAX", d.vol_scale_max), 1.0), 5.0),
         vol_scale_min=min(max(_float("HL_VOL_SCALE_MIN", d.vol_scale_min), 0.05), 1.0),
         net_beta_cap=max(_float("HL_NET_BETA_CAP", d.net_beta_cap), 0.0),
+        sprint=_bool("HL_SPRINT", d.sprint),
+        sprint_risk_pct=min(max(_float("HL_SPRINT_RISK_PCT", d.sprint_risk_pct), 0.1), 10.0),
+        sprint_total_risk_pct=min(max(_float("HL_SPRINT_TOTAL_RISK_PCT", d.sprint_total_risk_pct), 0.1), 20.0),
+        sprint_max_stop_pct=min(max(_float("HL_SPRINT_MAX_STOP_PCT", d.sprint_max_stop_pct), 0.2), 10.0),
+        sprint_min_profit_pct=max(_float("HL_SPRINT_MIN_PROFIT_PCT", d.sprint_min_profit_pct), 0.0),
+        sprint_max_hours=min(max(_float("HL_SPRINT_MAX_HOURS", d.sprint_max_hours), 0.5), 168.0),
+        bank_daily_reset=_bool("HL_BANK_DAILY_RESET", d.bank_daily_reset),
         kill_switch=_bool("HL_KILL_SWITCH", d.kill_switch),
         kill_min_trades=int(max(_float("HL_KILL_MIN_TRADES", d.kill_min_trades), 3)),
         kill_lookback_days=min(max(_float("HL_KILL_LOOKBACK_DAYS", d.kill_lookback_days), 1.0), 30.0),
