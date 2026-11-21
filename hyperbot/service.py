@@ -171,7 +171,9 @@ class Service:
         )
 
     def _op_close(self, a):
-        return self.executor.set_target(str(a["coin"]), 0.0, source="api", reason=str(a.get("reason", ""))[:500])
+        # The same path as the manager's close: the coin is held closed and the runner does not mistake it
+        # for a stop-out (which would start a cooldown and a review saying "closed by its stop-loss").
+        return self.tools.tool_close_position({"coin": a["coin"], "reason": str(a.get("reason", "closed through the API"))[:500]})
 
     def _op_set_playbook(self, a):
         return self.tools.tool_set_playbook(a)

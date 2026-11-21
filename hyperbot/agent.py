@@ -230,7 +230,9 @@ class TradingAgent:
 
     def tool_get_recent_decisions(self, a: dict) -> dict:
         n = max(1, min(int(a.get("count", 10)), 30))
-        return {"entries": self.journal.tail(n)}
+        noise = {"watcher", "band_skip", "shadow_maker", "protection"}  # high-volume logs that would push decisions out
+        entries = [e for e in self.journal.tail(400) if e.get("kind") not in noise]
+        return {"entries": entries[-n:], "note": "watcher events, band skips and shadow-test logs are left out; get_market_pulse shows the live market"}
 
     def tool_set_target_position(self, a: dict) -> dict:
         coin = self._check_coin(a["coin"])

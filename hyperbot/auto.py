@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import threading
 import json
+import re
 import os
 import time
 from datetime import datetime, timezone
@@ -29,7 +30,7 @@ from . import universe
 from .agent import TOOLS, AgentError, TradingAgent
 from .backtest import BacktestConfig, grid_search, walk_forward
 from .config import Settings
-from .data import HLData, interval_ms, load_history
+from .data import HLData, interval_ms, load_history, norm_coin
 from .risk import LIMIT_BOUNDS, Executor, set_limit_overrides, utc_now
 from .stats import expected_max_sharpe, hrp_weights, pbo_cscv, psr_from_stats, sharpe_stats
 from .strategies import DAY_STRATEGIES, DISCRETIONARY, get_strategy, tradable_strategies
@@ -45,7 +46,7 @@ def _read(path: Path):
 def _write(path: Path, obj) -> None:
     """Write JSON atomically, so a reader never sees a half-written file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(obj, indent=2, default=str), encoding="utf-8")
     os.replace(tmp, path)
 
@@ -242,7 +243,7 @@ def make_playbook(
     index = {(r["coin"], r["interval"], r["strategy"]): r for r in (scorecard or {}).get("rows", [])}
     clean = []
     for a in allocations[:MAX_ALLOCATIONS]:
-        coin = str(a.get("coin", "")).upper().strip()
+        coin = norm_coin(str(a.get("coin", "")))
         interval = str(a.get("interval", "")).strip()
         name = str(a.get("strategy", "")).strip()
         label = f"{coin} {interval} {name}"
@@ -485,11 +486,12 @@ class PortfolioRunner:
             c.pop(k)
         return c[coin]["side"] if coin in c else 0
 
-    def targets(self, playbook: dict) -> dict[str, dict]:
+    def targets(self, playbook: dict, commit: bool = True) -> dict[str, dict]:
         """Net target exposure per coin (as a fraction of equity) and the stop to use."""
         out: dict[str, dict] = {}
         day_off = bool(self.s.day_intervals) and bool(self._day_state()["done"])
         killed = self.killed()
+        unknown: set[str] = set()
         for a in playbook.get("allocations", []):
             if a.get("interval") not in self.s.research_intervals:
                 continue  # a timeframe that has been switched off (e.g. the 15m day sleeve) since the playbook was written
@@ -500,12 +502,17 @@ class PortfolioRunner:
             # never fired live, and path-dependent rules drifted away from their backtested signal.
             sig = self._signal(a)
             if sig is None:
-                continue  # no signal has ever been computed for this leg (its data cannot be read): skip it, not the book
+                # No signal could be computed for this leg (its data cannot be read, e.g. a 429 just after a
+                # restart). Do not treat that as "flat": the coin keeps whatever position it has this tick.
+                unknown.add(a["coin"])
+                continue
             t = out.setdefault(a["coin"], {"fraction": 0.0, "stop_loss_pct": a["stop_loss_pct"], "take_profit_pct": 0.0, "parts": []})
             tp = a.get("take_profit_pct") or 0.0
             if tp and (not t["take_profit_pct"] or tp < t["take_profit_pct"]):
                 t["take_profit_pct"] = tp  # the nearest target among this coin's allocations
-            part = sig * a["weight"] * playbook.get("risk_scale", 1.0) * self.s.exposure_multiplier
+            # The playbook's own weights only: risk_scale, the exposure multiplier and any partial bank are
+            # applied after the risk overlay, so the volatility target cannot scale them back up.
+            part = sig * a["weight"]
             in_day_sleeve = a["interval"] in self.s.day_intervals
             if in_day_sleeve:
                 if day_off:
@@ -527,7 +534,10 @@ class PortfolioRunner:
                 elif new >= 0 and old < 0 or (new > 0 and old == 0):
                     t[key] = new
             t["parts"].append(f"{a['strategy']}@{a['interval']}={sig:+.2f}" + (" (day sleeve off until tomorrow)" if in_day_sleeve and day_off else ""))
-        return self._overlay(out)
+        out = self._overlay(out, playbook.get("risk_scale", 1.0) * self.s.exposure_multiplier, commit=commit)
+        for coin in unknown:
+            out.setdefault(coin, {"fraction": 0.0, "stop_loss_pct": None, "take_profit_pct": 0.0, "parts": []})["unknown"] = True
+        return out
 
     def _risk_inputs(self, coins: list[str]):
         """Covariance and BTC betas of the coins' 4h returns, refreshed once a UTC day or when the coin set changes."""
@@ -552,35 +562,46 @@ class PortfolioRunner:
         self._risk_cache = {"day": day, "coins": list(rets.columns), "cov": cov, "beta": beta}
         return cov, beta
 
-    def _overlay(self, out: dict) -> dict:
-        """Apply the portfolio volatility target and the beta-adjusted net cap (see hyperbot/overlay.py)."""
+    def _overlay(self, out: dict, factor: float = 1.0, commit: bool = True) -> dict:
+        """Size the book: volatility target on the playbook's own weights, then risk_scale (`factor`) and any
+        partial bank per coin, then the beta-adjusted net cap as the last word (see hyperbot/overlay.py).
+
+        `commit=False` (a read-only look such as get_playbook) leaves the stored scale and report untouched.
+        """
         from . import overlay
 
         s = self.s
-        weights = {c: t["fraction"] for c, t in out.items() if abs(t["fraction"]) > 1e-9}
-        if not weights or (s.vol_target_pct <= 0 and s.net_beta_cap <= 0):
-            return out
-        try:
-            cov, beta = self._risk_inputs(list(weights))
-        except Exception:
-            cov = beta = None
-        if cov is None:
-            return out  # not enough history to measure risk: leave the playbook's sizes as they are
+        bank = self.state.get("bank_factor", {})
+        base = {c: t["fraction"] for c, t in out.items() if abs(t["fraction"]) > 1e-9}
+        weights = dict(base)
         info: dict = {}
-        if s.vol_target_pct > 0:
+        cov = beta = None
+        if weights and (s.vol_target_pct > 0 or s.net_beta_cap > 0):
+            try:
+                cov, beta = self._risk_inputs(list(weights))
+            except Exception:
+                cov = beta = None
+        if cov is not None and s.vol_target_pct > 0:
             scale, vol = overlay.vol_scale(weights, cov, s.vol_target_pct / 100, s.vol_scale_max, self.state.get("vol_scale"), s.vol_scale_min)
-            self.state["vol_scale"] = scale
+            if commit:
+                self.state["vol_scale"] = scale
             weights = {c: w * scale for c, w in weights.items()}
             info.update(forecast_vol_pct=round(vol * 100, 1), vol_scale=round(scale, 3))
-        if s.net_beta_cap > 0:
+        weights = {c: w * factor * float(bank.get(c, 1.0)) for c, w in weights.items()}
+        if cov is not None and s.net_beta_cap > 0:
             weights, before, after = overlay.cap_net_beta(weights, beta, s.net_beta_cap)
             info.update(net_beta_before=round(before, 3), net_beta_after=round(after, 3), net_beta_capped=abs(before) > s.net_beta_cap)
-        self.state["overlay"] = {**info, "time": utc_now().isoformat(timespec="seconds")}
+        if commit and info:
+            self.state["overlay"] = {**info, "risk_scale": round(factor, 3), "time": utc_now().isoformat(timespec="seconds")}
         for c, t in out.items():
-            if c in weights:
-                if abs(weights[c] - t["fraction"]) > 1e-9:
-                    t["parts"].append(f"risk overlay x{weights[c] / t['fraction']:.2f}")
-                t["fraction"] = weights[c]
+            if c not in weights:
+                continue
+            ratio = weights[c] / base[c]
+            if abs(ratio - 1) > 1e-9:
+                t["parts"].append(f"sized x{ratio:.2f} (risk overlay, risk_scale{', partial bank' if c in bank else ''})")
+            t["fraction"] = weights[c]
+            if "day_fraction" in t:
+                t["day_fraction"] *= ratio
         return out
 
     def _trail(self, coin: str, t: dict, pos) -> str | None:
@@ -675,6 +696,11 @@ class PortfolioRunner:
                 continue  # a position this bot did not open: leave it alone
             t = targets.get(coin, {"fraction": 0.0, "stop_loss_pct": None, "parts": []})
             cur = acct.positions[coin].notional if coin in acct.positions else 0.0
+            if t.get("unknown"):
+                # One of this coin's legs has no signal this tick: hold the position as it is (its exchange stop
+                # stays in place) rather than closing it on missing data.
+                results.append({"coin": coin, "target_fraction": None, "status": "hold", "signals": ["signal unavailable this tick: position held"]})
+                continue
             # A position that vanished without us closing it was stopped out:
             # stay out of that side until the strategies change their mind.
             if applied.get(coin, 0) != 0 and cur == 0:
@@ -773,7 +799,7 @@ How the pieces work:
 - After a stop-out (exchange stop, trailing stop or time limit) the same side of that coin is shut for a cooldown, shown with hours left under `cooldown_after_stop` in `get_playbook`. Writing a new playbook does not lift it, and the engine will hold that side flat until it expires; the opposite side is open if the evidence points there. Use the time to look elsewhere instead of re-entering the chop that just stopped you.
 - Call `get_track_record` at every review before writing a playbook. It is the only place you see what your decisions actually earned, after fees, per strategy and timeframe. The research scorecard is a backtest; this is the live result. When a rule or a sleeve keeps losing live over several trades (for example losses several times the size of its wins), cut its weight or drop it even if its backtest looks good, and say so in the rationale. Weigh live results by how many trades they rest on: two trades prove nothing, ten start to.
 - A kill switch in code switches off any strategy@timeframe whose live trades over the last two weeks are a net loss across 15 or more trades, for a week. `get_playbook` lists them under `strategies_switched_off`; the engine ignores them in any playbook, so do not allocate to them, and use the time to back what is working instead.
-- Two portfolio controls in code then resize the whole book, whatever the playbook says (`get_playbook` shows them under `risk_overlay`): a volatility target scales every position so the book's forecast annual volatility is about the owner's target (never more than double, or less than a quarter of, your sizes), and a net cap keeps net exposure in BTC terms (each coin's size x its beta to BTC) within 1x equity by shrinking the side that dominates. A five-year backtest of this book showed that running it at 2x mostly one way lost 98% at the worst point, while these controls kept the edge with no losing year. So your weights set the mix and the relative conviction; the controls set the total. Several correlated shorts will be shrunk together; a long leg that genuinely hedges lets the shorts stay bigger.
+- Two portfolio controls in code then resize the whole book, whatever the playbook says (`get_playbook` shows them under `risk_overlay`): a volatility target scales every position so the book's forecast annual volatility is about the owner's target (never more than double, or less than a quarter of, your sizes), and a net cap keeps net exposure in BTC terms (each coin's size x its beta to BTC) within 1x equity by shrinking the side that dominates. A five-year backtest of this book showed that running it at 2x mostly one way lost 98% at the worst point, while these controls kept the edge with no losing year. So your weights set the mix and the relative conviction; the controls set the total. Several correlated shorts will be shrunk together; a long leg that genuinely hedges lets the shorts stay bigger. Because of these controls, the leverage figures elsewhere in these instructions (2x-4x, 5x-10x) describe the weights you write, not the final exposure: on volatile days the book runs far smaller, and that is intended. `risk_scale` still works as your own caution lever on top of them, and a partial bank stays banked until you write a new playbook.
 - An order-book watcher streams Hyperliquid and Binance prices and Binance liquidations every second. When a position is hit by a fast move or a liquidation burst and the money at stake is worth several times the cost of a review, it calls you with the numbers. Binance usually moves first, so a sharp Binance move against a position is an early warning, not noise. Smaller events it only logs: `get_recent_decisions` shows them as `watcher` entries. It also watches aggressive order flow, volume, the top of the book, funding and open interest, and calls you on a short squeeze or long cascade against a position, or a burst of flow against it far beyond normal. Read `get_market_pulse` at every review: it is the only place you see Binance's order flow and liquidations.
 - How far a move has already run, from 4,949 past trend entries (ema_cross, vol_breakout, adaptive_regime on 4h, 20 coins, two years, net of fees and funding, own exits): entries taken after the coin had already moved 5-8% in the trade's direction over the day averaged +2.5% and those after 8%+ averaged +3.3% (73% of all the profit, in both halves of the period) but won only about a third of the time, while entries against the last day's move averaged -0.2%. After a 7-day move of more than 20% in the trade's direction, entries averaged only +0.6% with a typical trade at -5.5%. So a big day is not a reason to skip a trend entry; it is a reason to size for a low win rate and give the stop room to survive a bounce. A large 7-day run is the real sign of exhaustion: be more selective there, or wait for a pullback or retest. Check each candidate's 1-day and 7-day move before sizing it.
 - Smaller coins: over the same two years, trend trades on 15 alts averaged +1.2% (11 of 15 coins positive, steady in both halves; ZEC alone lifts the average a lot, and HYPE, OP and LTC lost) against +1.0% on the majors. But alt trends paid +1.8% a trade when BTC was trending (3%+ over the week) and only +0.6% when BTC was quiet: most of an alt's trend is the market's move, amplified. So when the majors' trend fades, do look across the whole exchange with `scan_market`, `research_coin`, `get_trending` and `search_news`, but go into an alt only when it has its own reason to move (a catalyst, an order book leaning its way, crowded funding on the other side, a clean trend on its own chart), not just because the majors went quiet. Price in the extra cost: wider spreads (often 5-10 bp against under 1 bp on BTC), thinner books and lower leverage caps.
@@ -975,7 +1001,27 @@ def bank_status(settings: Settings, state: dict, equity: float, deposits: float 
     }
 
 
-def track_record(fills: list[dict], playbooks: list[dict], max_trades: int = 30) -> dict:
+def signalled_legs(trades: list[dict]) -> dict[str, list[tuple[float, list[str]]]]:
+    """From the executor's trade journal: per coin, the strategy legs with a non-zero signal at each autopilot trade.
+
+    The runner writes each trade's reason as "ema_cross@4h=-1.00, tsmom@4h=+0.00"; only legs that were actually
+    signalling caused the trade.
+    """
+    out: dict[str, list[tuple[float, list[str]]]] = {}
+    for e in trades:
+        if e.get("source") != "autopilot" or not e.get("time"):
+            continue
+        legs = [m.group(1) for m in re.finditer(r"([A-Za-z0-9_]+@[0-9]+[mhd])=([+-]?[0-9.]+)", str(e.get("reason", ""))) if abs(float(m.group(2))) > 1e-9]
+        if legs:
+            out.setdefault(norm_coin(e.get("coin", "")), []).append((datetime.fromisoformat(e["time"]).timestamp(), legs))
+    return out
+
+
+def _trade_close_ts(trade: dict) -> float:
+    return float(trade.get("closed_ts") or 0.0)
+
+
+def track_record(fills: list[dict], playbooks: list[dict], max_trades: int = 30, signalled: dict | None = None) -> dict:
     """Round trips rebuilt from fills, each tagged with the playbook legs that were on its coin when it opened.
 
     A trade starts when a coin's position leaves zero and ends when it returns to zero or flips. Its
@@ -987,11 +1033,16 @@ def track_record(fills: list[dict], playbooks: list[dict], max_trades: int = 30)
     )
 
     def legs_at(coin: str, t: float) -> list[str]:
+        if signalled is not None:
+            # Precise attribution: the legs that were signalling at the autopilot trade that opened it.
+            hits = [legs for when, legs in signalled.get(coin, []) if abs(when - t) <= 120]
+            if hits:
+                return hits[-1]
         legs: list[str] = []
         for when, allocs in books:
             if when > t:
                 break
-            legs = [f"{a['strategy']}@{a['interval']}" for a in allocs if str(a.get("coin", "")).upper() == coin]
+            legs = [f"{a['strategy']}@{a['interval']}" for a in allocs if norm_coin(str(a.get("coin", ""))) == coin]
         return legs or ["manual or no playbook leg"]
 
     open_: dict[str, dict] = {}
@@ -1041,6 +1092,7 @@ def track_record(fills: list[dict], playbooks: list[dict], max_trades: int = 30)
                 "hours": round((t["closed"] - t["opened"]) / 3600, 1),
                 "pnl_usd": round(t["pnl"], 2),
                 "legs": t["legs"],
+                "closed_ts": t["closed"],
             }
             for t in trades[-max_trades:]
         ],
@@ -1074,7 +1126,7 @@ class PortfolioAgent(TradingAgent):
             return super().dispatch(name, args)
 
     def _check_coin(self, coin: str) -> str:
-        return coin.upper().strip()  # reading signals for any perp is fine; trading is gated by the risk engine
+        return norm_coin(coin)  # reading signals for any perp is fine; trading is gated by the risk engine
 
     def tool_get_account(self, a: dict) -> dict:
         out = super().tool_get_account(a)
@@ -1085,7 +1137,7 @@ class PortfolioAgent(TradingAgent):
         w = getattr(self.runner, "watcher", None)
         if w is None:
             return {"note": "the order-book watcher is not running in this process"}
-        coins = [str(c).upper() if not str(c).startswith("k") else str(c) for c in (a.get("coins") or [])] or None
+        coins = [norm_coin(c) for c in (a.get("coins") or [])] or None
         return {"pulse": w.pulse(coins), "market": w.market_context(), "binance_streaming": w.binance_ok,
                 "note": "flow_5m_unusualness_z compares the last 5 minutes' net flow with the earlier 5-minute windows of the last hour (robust z); positive flow = takers buying"}
 
@@ -1102,7 +1154,7 @@ class PortfolioAgent(TradingAgent):
         return {"days": days, **track_record(fills, playbooks)}
 
     def tool_analyze_portfolio(self, a: dict) -> dict:
-        keys = [f"{str(x['coin']).upper()}|{x['interval']}|{x['strategy']}" for x in a.get("legs") or []]
+        keys = [f"{norm_coin(x['coin'])}|{x['interval']}|{x['strategy']}" for x in a.get("legs") or []]
         view = portfolio_view(load_returns(self.s), keys)
         if view is None:
             return {"error": "need at least two researched legs with return history", "asked_for": keys}
@@ -1131,7 +1183,7 @@ class PortfolioAgent(TradingAgent):
         }
 
     def tool_research_coin(self, a: dict) -> dict:
-        coin = str(a["coin"]).upper().strip()
+        coin = norm_coin(a["coin"])
         if self.s.universe_mode != "auto":
             return {"error": "the universe is fixed to the configured coins (HL_UNIVERSE=fixed)"}
         market = next((r for r in universe.scan(self.data, self.s.min_volume_usd) if r["coin"] == coin), None)
@@ -1196,7 +1248,7 @@ class PortfolioAgent(TradingAgent):
         if not pb:
             return {"playbook": None, "note": "no playbook yet: the account is flat until you set one"}
         try:
-            live = {c: {"net_target_fraction": round(t["fraction"], 3), "signals": t["parts"]} for c, t in self.runner.targets(pb).items()}
+            live = {c: {"net_target_fraction": round(t["fraction"], 3), "signals": t["parts"]} for c, t in self.runner.targets(pb, commit=False).items()}
         except Exception as e:
             live = {"error": str(e)}
         return {
@@ -1221,7 +1273,7 @@ class PortfolioAgent(TradingAgent):
         }
 
     def tool_close_position(self, a: dict) -> dict:
-        coin = str(a["coin"]).upper()
+        coin = norm_coin(a["coin"])
         pos = self.executor.account().positions.get(coin)
         result = self.executor.set_target(coin, 0.0, source="manager", reason=str(a.get("reason", ""))[:500])
         if pos and result.get("status") == "executed":
@@ -1237,6 +1289,7 @@ class PortfolioAgent(TradingAgent):
 
     def tool_set_playbook(self, a: dict) -> dict:
         self.runner.state["blocked"].clear()  # a new decision supersedes earlier stop-outs and manual closes
+        self.runner.state.pop("bank_factor", None)  # and sizes from scratch: the new weights are what you want now
         _write(self.runner.path, self.runner.state)
         pb, warnings = make_playbook(
             self.s, load_scorecard(self.s), a.get("allocations") or [], a.get("risk_scale", 1.0), a.get("rationale", ""), source="llm"
@@ -1267,7 +1320,7 @@ class AutoPilot:
         self.log = log
         self.on_event = on_event
         self.runner = PortfolioRunner(settings, executor)
-        self.last_review = 0.0
+        self.last_review = float(self.runner.state.get("last_review", 0.0))  # persisted: a restart is not a reason to review
         self.last_review_equity = 0.0
         self.last_review_profit: float | None = None  # equity minus deposits at the last review of any kind
         self.last_event_review = 0.0
@@ -1382,13 +1435,17 @@ class AutoPilot:
                 # In profit: the rest can no longer turn into a loss. The runner places this level on its next pass.
                 entry = pos.entry_px * (1 + side * 0.001)
                 trail["stop"] = max(trail["stop"] or -np.inf, entry) if side > 0 else min(trail["stop"] or np.inf, entry)
+        # Keep the banked share off: a per-coin factor the runner applies after the volatility target, so the
+        # target cannot buy the half straight back (it measures the playbook's own weights, which are unchanged).
+        # A new playbook from the manager starts again at full size.
+        bank = state.setdefault("bank_factor", {})
+        for coin in kept:
+            bank[coin] = round(float(bank.get(coin, 1.0)) * keep, 6)
         pb = load_playbook(self.s)
         if pb:
-            # The runner sizes positions from these weights, so without this it would rebuild them at once.
-            for a in pb.get("allocations", []):
-                a["weight"] = round(a["weight"] * keep, 4) if a["coin"] in kept else a["weight"]
             pb["allocations"] = [a for a in pb["allocations"] if a["coin"] in kept or a["coin"] not in positions]
             _write(Path(self.s.state_dir) / "playbook.json", pb)
+        _write(self.runner.path, state)
 
     def _research_job(self) -> None:
         try:
@@ -1400,6 +1457,7 @@ class AutoPilot:
     def manage(self, card: dict, fresh_research: bool, event: str = "", ask: str = STOP_ASK) -> None:
         """Let the LLM (or the fallback rule) decide the playbook. `event` says why, if it is not a routine review."""
         self.last_review = time.time()
+        self.runner.state["last_review"] = self.last_review
         if not self.use_llm:
             if fresh_research or load_playbook(self.s) is None:
                 self._rules(card, "LLM disabled")
@@ -1436,7 +1494,21 @@ class AutoPilot:
             return
         if not fills:
             return
-        record = track_record(fills, self.executor.journal.tail(500, kind="playbook"))
+        journal_trades = self.executor.journal.tail(2000, kind="trade")
+        record = track_record(fills, self.executor.journal.tail(500, kind="playbook"), max_trades=10_000, signalled=signalled_legs(journal_trades))
+        # Leave out trades a person or another part of the system closed (manager, owner, watcher): those exits
+        # are not the strategy's own, and charging them to it would switch off rules for someone else's decision.
+        others = [datetime.fromisoformat(e["time"]).timestamp() for e in journal_trades
+                  if e.get("source") in ("manager", "api", "watcher", "agent") and abs(float(e.get("requested_target_usd") or 0)) < 1e-9]
+        own = [tr for tr in record["trades"] if not any(abs(_trade_close_ts(tr) - t) <= 120 for t in others)]
+        by: dict[str, dict] = {}
+        for tr in own:
+            for leg in tr["legs"]:
+                b = by.setdefault(leg, {"trades": 0, "wins": 0, "pnl_usd": 0.0})
+                b["trades"] += 1
+                b["wins"] += tr["pnl_usd"] > 0
+                b["pnl_usd"] += tr["pnl_usd"] / len(tr["legs"])
+        record = {**record, "by_strategy": by}
         killed = self.runner.state.setdefault("killed", {})
         for leg, r in record["by_strategy"].items():
             if "@" not in leg or leg in killed:
@@ -1446,6 +1518,7 @@ class AutoPilot:
                 killed[leg] = {"until": time.time() + self.s.kill_days * 86400, "why": why}
                 self.executor.journal.write("kill_switch", leg=leg, why=why, days=self.s.kill_days)
                 self.log(f"kill switch: {leg} off for {self.s.kill_days:g} days: {why}")
+                self.runner.review_requested = f"the kill switch switched off {leg} for {self.s.kill_days:g} days ({why}); positions it held will be closed"
         _write(self.runner.path, self.runner.state)
 
     def tick(self) -> list[dict]:
@@ -1516,6 +1589,7 @@ class AutoPilot:
             # The owner wants to see a decision now. Same review as a scheduled one, outside every cooldown.
             self.last_owner_review = time.time()
             self.last_review = time.time()
+            self.runner.state["last_review"] = self.last_review
             self.last_review_equity, self.last_review_profit = equity, profit
             self.log(f"the owner asked for a review ({asked}): reviewing now")
             self.manage(card, False, event=f"the owner asked for a review now: {asked}", ask=self.OWNER_ASK)

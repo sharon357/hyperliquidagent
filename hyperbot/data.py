@@ -241,9 +241,14 @@ def _cached_fetch(path: Path, fetch, start_ms: int, end_ms: int, step_ms: int, r
         parts = [cached]
         first = int(cached.index[0].timestamp() * 1000)
         last = int(cached.index[-1].timestamp() * 1000)
-        if start_ms < first - step_ms:
-            parts.append(fetch(start_ms, first))
-        parts.append(fetch(last, end_ms))  # refetches the last bar, which may have been open
+        try:
+            if start_ms < first - step_ms:
+                parts.append(fetch(start_ms, first))
+            parts.append(fetch(last, end_ms))  # refetches the last bar, which may have been open
+        except Exception:
+            # The exchange is briefly unavailable (429, 5xx, timeout): the cached history is a better answer
+            # than none. The caller sees the last cached bar and fetches again on its next pass.
+            return cached
         df = pd.concat([p for p in parts if not p.empty])
         df = df[~df.index.duplicated(keep="last")].sort_index()
     if not df.empty:
@@ -269,6 +274,12 @@ def attach_funding(df: pd.DataFrame, funding: pd.Series, interval: str) -> pd.Da
     return out
 
 
+def norm_coin(coin: str) -> str:
+    """Hyperliquid coin name as the exchange spells it: upper case, except the 1000x 'k' prefix (kPEPE)."""
+    c = str(coin).strip()
+    return c if (c[:1] == "k" and c[1:].isupper()) else c.upper()
+
+
 def load_history(
     coin: str,
     interval: str = "1h",
@@ -280,7 +291,7 @@ def load_history(
     with_funding: bool = True,
 ) -> pd.DataFrame:
     """OHLCV + funding for a coin. Index is the UTC bar open time."""
-    coin = coin.upper()
+    coin = norm_coin(coin)
     step = interval_ms(interval)
     end = now_ms()
     start = end - int(days * 86_400_000)

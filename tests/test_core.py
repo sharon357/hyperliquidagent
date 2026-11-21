@@ -557,7 +557,8 @@ def test_runner_reuses_signals_until_a_new_bar_closes_and_survives_a_bad_coin(st
     runner = auto.PortfolioRunner(s, ex)
     pb = {"allocations": [{"coin": c, "interval": "4h", "strategy": "x", "params": {}, "weight": 0.5, "stop_loss_pct": 3.0} for c in ("BTC", "ETH")]}
     t1 = runner.targets(pb)
-    assert t1["BTC"]["fraction"] == pytest.approx(0.5) and "ETH" not in t1  # ETH's failure does not stop BTC
+    assert t1["BTC"]["fraction"] == pytest.approx(0.5)  # ETH's failure does not stop BTC
+    assert t1["ETH"].get("unknown") is True  # and ETH is held as it is, not treated as flat
     assert ex.journal.tail(5, kind="error")
     runner.targets(pb)
     assert fetches.count("BTC") == 1  # the last bar is still the latest closed one: no new download
@@ -609,6 +610,38 @@ def test_runner_applies_the_overlay_to_a_crowded_short_book(stack, monkeypatch):
     assert sum(abs(x["fraction"]) for x in t.values()) < 2.4 * 0.75  # three -0.8 shorts (~2.4x, beta ~1) cut to ~1x
     assert runner.state["overlay"]["net_beta_capped"] is True and runner.state["overlay"]["net_beta_after"] == pytest.approx(-1.0, abs=1e-6)
     assert any("risk overlay" in p for p in t["BTC"]["parts"])
+
+
+def test_a_failed_fetch_holds_the_position_instead_of_closing_it(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    ex.set_target("BTC", 5000, stop_loss_pct=5)
+    runner = auto.PortfolioRunner(s, ex)
+    runner.state["applied"]["BTC"] = 1
+
+    def broken(*a, **k):
+        raise RuntimeError("HTTP 429")  # just after a restart: no cached signal yet
+
+    monkeypatch.setattr(auto, "load_history", broken)
+    pb = {"allocations": [{"coin": "BTC", "interval": "4h", "strategy": "x", "params": {}, "weight": 0.5, "stop_loss_pct": 5.0}]}
+    res = runner.step(pb)
+    assert broker.account().positions["BTC"].notional == pytest.approx(5000)  # still held
+    assert res[0]["status"] == "hold" and "unavailable" in res[0]["signals"][0]
+
+
+def test_history_falls_back_to_the_cache_when_the_exchange_fails(tmp_path):
+    from hyperbot import data as hd
+
+    path = tmp_path / "x.csv"
+    idx = pd.date_range("2026-01-01", periods=5, freq="1h", tz="UTC")
+    pd.DataFrame({"close": [1.0, 2, 3, 4, 5]}, index=idx).rename_axis("time").to_csv(path)
+
+    def fail(a, b):
+        raise RuntimeError("HTTP 503")
+
+    out = hd._cached_fetch(path, fail, 0, int(idx[-1].timestamp() * 1000) + 3_600_000, 3_600_000, refresh=False)
+    assert len(out) == 5 and out["close"].iloc[-1] == 5
 
 
 def test_runner_ignores_legs_on_a_timeframe_that_was_switched_off(stack, monkeypatch):
@@ -1106,6 +1139,48 @@ def test_watcher_closes_a_trend_trade_on_a_big_fast_move_and_tells_the_manager(s
     assert "BTC" not in broker.account().positions and runner.review_requested is None
 
 
+def test_watcher_closes_when_checked_every_second_as_in_production(stack, monkeypatch):
+    """The move builds through 0.3% (log only) before it reaches 0.7%: the small reading must not mute the close."""
+    import threading
+    import types
+
+    from hyperbot import auto
+    from hyperbot.watcher import MarketWatcher
+
+    s, data, broker, ex = stack
+    s.watch_min_stake_pct = 0.0
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    ex.set_target("BTC", 2000.0, stop_loss_pct=5.0, source="test")
+    runner = auto.PortfolioRunner(s, ex)
+    runner.state["applied"]["BTC"] = 1
+    w = MarketWatcher(s, types.SimpleNamespace(lock=threading.Lock(), executor=ex, runner=runner), log=lambda m: None, binance=False)
+    w.trend_side = lambda coin: 1
+    start = 1_000_000
+    for i in range(600):
+        w.book.quote("hl", "BTC", (start + i) * 1000, 100.0 + 0.001 * (i % 3))
+    closed_at = None
+    for k in range(1, 31):  # -1% over 30 s, checked every second
+        sec = start + 599 + k
+        w.book.quote("hl", "BTC", sec * 1000, 100.0 - 0.034 * k)
+        w.decide(sec)
+        if "BTC" not in broker.account().positions:
+            closed_at = k
+            break
+    assert closed_at is not None, "the watcher never closed the trend trade"
+    logged = [e for e in ex.journal.tail(20, kind="watcher") if e["event"] == "fast_move"]
+    assert logged and logged[-1]["move_pct"] >= 0.7
+
+
+def test_watcher_does_not_auto_close_without_a_usual_move_reference(tmp_path):
+    """Right after a restart there is no history for the "4x its usual move" guard: log, but never auto-close."""
+    w, journal = _watcher(tmp_path, {"BTC": Position("BTC", 20.0, 100.0, 100.0)})
+    w.trend_side = lambda coin: 1
+    now = _feed(w, "hl", "BTC", [100.0] * 31 + [99.0])  # 32 s of history only
+    evs = [e for e in w.events(now) if e["kind"] == "fast_move"]
+    assert evs and evs[0]["act"] is False
+
+
 def test_watcher_daily_cap_on_closes(stack, monkeypatch):
     import threading
     import types
@@ -1191,6 +1266,32 @@ def test_kill_switch_turns_off_a_strategy_that_keeps_losing_live(stack, monkeypa
     s.research_intervals = ["15m", "1h", "4h"]
     t = pilot.runner.targets({"allocations": [{"coin": "BTC", "interval": "15m", "strategy": "rsi_reversion", "params": {}, "weight": 0.5, "stop_loss_pct": 3}]})
     assert "BTC" not in t  # the switched-off strategy trades nothing
+
+
+def test_kill_switch_blames_only_signalling_legs_and_ignores_manager_closes(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    s.kill_min_trades = 3
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    ex.journal.write("playbook", source="llm", allocations=[{"coin": "BTC", "interval": "4h", "strategy": "ema_cross"}, {"coin": "BTC", "interval": "4h", "strategy": "tsmom"}])
+    t0 = time.time() + 1
+    fills = []
+    for k in range(4):  # four losing BTC trades opened by the autopilot while only tsmom was signalling
+        open_t = t0 + k * 300
+        ex.journal.write("trade", source="autopilot", coin="BTC", reason="ema_cross@4h=+0.00, tsmom@4h=+1.00", requested_target_usd=100.0)
+        fills += [{"coin": "BTC", "side": "B", "sz": "1", "closedPnl": "0", "fee": "0.01", "time": int(open_t * 1000)},
+                  {"coin": "BTC", "side": "A", "sz": "1", "closedPnl": "-1", "fee": "0.01", "time": int((open_t + 60) * 1000)}]
+    monkeypatch.setattr(broker, "fills", lambda since: fills, raising=False)
+    monkeypatch.setattr(auto, "datetime", auto.datetime)
+    # journal times are "now"; shift the fills onto them so the open matches the journal entries
+    now = time.time()
+    for i, f in enumerate(fills):  # four separate round trips, one second apart, each closed half a second later
+        f["time"] = int((now + (i // 2) * 1.0 + (0.5 if i % 2 else 0)) * 1000)
+    pilot._kill_switch()
+    killed = pilot.runner.killed()
+    assert "tsmom@4h" in killed and "ema_cross@4h" not in killed  # the leg that was not signalling is not blamed
+    assert "kill switch" in (pilot.runner.review_requested or "")
 
 
 def test_watcher_needs_a_meaningful_stake_to_wake_the_manager(tmp_path):
@@ -1938,11 +2039,39 @@ def test_profit_target_banks_half_and_protects_the_rest(stack, monkeypatch):
     pilot.tick()
     pos = broker.account().positions["BTC"]
     assert pos.notional == pytest.approx(8600 * 0.5, rel=0.02)  # half of the position is banked
-    assert auto.load_playbook(s)["allocations"][0]["weight"] == pytest.approx(0.4)  # and the runner will not rebuild it
+    assert auto.load_playbook(s)["allocations"][0]["weight"] == pytest.approx(0.8)  # the manager's weight is untouched
+    assert pilot.runner.state["bank_factor"]["BTC"] == pytest.approx(0.5)  # the banked half is held off after sizing
     assert broker.get_protection("BTC")["stop_px"] == pytest.approx(100.1)  # the rest cannot become a loss
     assert "50% of every position closed" in events[-1]
     pilot.tick()
     assert broker.account().positions["BTC"].notional == pytest.approx(pos.notional, rel=0.02) and len(events) == 2
+
+
+def test_bank_survives_the_volatility_target(stack, monkeypatch):
+    """With the risk overlay active, a partial bank must stay banked: the vol target measures the playbook's
+    own weights, so halving the position does not make it scale the book back up (audit finding, 2026-11-21)."""
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    rng = np.random.default_rng(3)
+    idx = pd.date_range(end=pd.Timestamp.now(tz="UTC").floor("4h") - pd.Timedelta(hours=4), periods=600, freq="4h")
+    close = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, len(idx))))
+    df = pd.DataFrame({"open": close, "high": close, "low": close, "close": close, "volume": 1.0, "funding": 0.0}, index=idx)
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: df)
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    s.vol_target_pct, s.net_beta_cap = 40.0, 0.0
+    runner = auto.PortfolioRunner(s, ex)
+    pb = {"risk_scale": 1.0, "allocations": [{"coin": "BTC", "interval": "4h", "strategy": "x", "params": {}, "weight": 0.8, "stop_loss_pct": 5.0}]}
+    first = runner.targets(pb)["BTC"]["fraction"]
+    assert runner.state["overlay"]["vol_scale"] != 1.0  # the overlay is really on in this test
+    runner.state["bank_factor"] = {"BTC": 0.5}
+    assert runner.targets(pb)["BTC"]["fraction"] == pytest.approx(first * 0.5)  # stays half: nothing bought back
+    pb_half = {**pb, "risk_scale": 0.5}
+    runner.state.pop("bank_factor")
+    assert runner.targets(pb_half)["BTC"]["fraction"] == pytest.approx(first * 0.5)  # risk_scale is honoured too
+    before = dict(runner.state["overlay"])
+    runner.targets(pb, commit=False)  # a read-only look changes nothing stored
+    assert runner.state["overlay"] == before
 
 
 def test_day_sleeve_stops_for_the_day_at_its_target_and_at_its_loss_limit(stack, monkeypatch):

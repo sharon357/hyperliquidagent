@@ -175,10 +175,10 @@ class PriceBook:
             q = list(self.px.get((venue, coin), ()))
         if len(q) < 2 or now - q[-1][0] > 10:  # stale feed
             return None
-        past = [m for s, m in q if s <= now - window]
-        if not past:
+        past = [(s, m) for s, m in q if s <= now - window]
+        if not past or now - past[-1][0] > window + 5:  # after a feed gap the last old sample is minutes old
             return None
-        return q[-1][1] / past[-1] - 1
+        return q[-1][1] / past[-1][1] - 1
 
     def usual_move(self, venue: str, coin: str, window: float) -> float | None:
         """Typical absolute size of a `window`-second move over the stored history (median), or None."""
@@ -206,14 +206,16 @@ class MarketWatcher:
         self.binance = binance
         self.ledger = AICostLedger(settings)
         self.stop = threading.Event()
-        self.last_event: dict[tuple[str, str], float] = {}
-        self.spent = {"day": "", "usd": 0.0}
+        self.last_event: dict[tuple[str, str], float] = {}  # (coin, kind) -> when it last caused an action or a review
+        self.last_logged: dict[tuple[str, str], tuple[float, float]] = {}  # (coin, kind) -> (when, size) last journalled
+        self.spent = (getattr(getattr(pilot, "runner", None), "state", {}) or {}).get("watcher", {}).get("spent") or {"day": "", "usd": 0.0}
         self.coins: list[str] = []
         self._positions: dict = {}
         self._positions_at = 0.0
         self.binance_ok: bool | None = None
         self._trend: dict[str, tuple[float, int]] = {}
-        self.acted = {"day": "", "count": 0, "by_coin": {}}
+        saved = getattr(pilot.runner, "state", {}).get("watcher", {}) if hasattr(pilot, "runner") else {}
+        self.acted = saved.get("acted") or {"day": "", "count": 0, "by_coin": {}}  # caps survive restarts
         self._bn_coin: dict[str, str] = {}
         self._bs_coin: dict[str, str] = {}
         self.market: dict = {}  # slow context: funding across venues, Coinbase premium, DVOL, ratios, session
@@ -296,7 +298,12 @@ class MarketWatcher:
         return [binance_symbol(c) for c in coins if binance_symbol(c) in live]
 
     def _watch_list(self) -> list[str]:
-        coins = set(self.s.coins) | set(self.pilot.runner.state.get("applied", {}))
+        try:
+            with self.pilot.lock:
+                applied = list(self.pilot.runner.state.get("applied", {}))
+        except Exception:
+            applied = []
+        coins = set(self.s.coins) | set(applied)
         try:
             from .auto import load_playbook
 
@@ -334,8 +341,11 @@ class MarketWatcher:
             self.log(f"watcher: streaming {len(coins)} coins from {', '.join(j[0].replace('watch-', '') for j in jobs)}")
             # Re-read the watch list every 10 minutes; resubscribe only if it changed.
             while not self.stop.wait(600):
-                if self._watch_list() != coins:
-                    break
+                try:
+                    if self._watch_list() != coins:
+                        break
+                except Exception as e:
+                    self.log(f"watcher: could not refresh the coin list ({type(e).__name__}: {e})")
             local_stop.set()
             for t in threads:
                 t.join(15)
@@ -389,12 +399,13 @@ class MarketWatcher:
                     continue
                 against = -side * m
                 seen[venue] = against
-                usual = self.book.usual_move(venue, coin, w) or 0.0
+                usual_known = self.book.usual_move(venue, coin, w)
+                usual = usual_known or 0.0
                 if against * 100 >= self.s.watch_min_move_pct and against >= 4 * usual:
                     if worst is None or against > worst[1]:
-                        worst = (venue, against, usual)
+                        worst = (venue, against, usual, usual_known is not None)
             if worst:
-                venue, against, usual = worst
+                venue, against, usual, has_history = worst
                 trend = self.trend_side(coin) == side
                 # Every venue that is streaming has to show most of the move, so one bad print cannot close a position.
                 confirmed = all(a >= 0.6 * act_at for a in seen.values())
@@ -402,7 +413,7 @@ class MarketWatcher:
                     "kind": "fast_move", "coin": coin, "venue": {"bn": "Binance", "hl": "Hyperliquid"}[venue],
                     "move_pct": round(against * 100, 3), "usual_pct": round(usual * 100, 3), "window_s": w,
                     "position_usd": round(pos.notional, 2), "at_stake_usd": round(notional * against * ACT_PROBABILITY, 2),
-                    "trend_position": trend, "confirmed_on": sorted(seen), "act": bool(trend and confirmed and against >= act_at),
+                    "trend_position": trend, "confirmed_on": sorted(seen), "act": bool(trend and confirmed and has_history and against >= act_at),
                     "what": f"{coin} moved {against * 100:.2f}% against the {'long' if side > 0 else 'short'} in {w:.0f}s on "
                             f"{'Binance' if venue == 'bn' else 'Hyperliquid'} (usual {usual * 100:.2f}%)",
                 })
@@ -497,8 +508,7 @@ class MarketWatcher:
         for ev in sorted(evs, key=lambda e: -e["at_stake_usd"]):
             key = (ev["coin"], ev["kind"])
             if now - self.last_event.get(key, 0) < 600:
-                continue  # already raised in the last ten minutes
-            self.last_event[key] = now
+                continue  # already acted on or reviewed in the last ten minutes
             room = self.acted["count"] < self.s.watch_act_max_per_day and self.acted["by_coin"].get(ev["coin"], 0) < self.s.watch_act_max_per_coin
             if ev.get("act") and self.s.watch_act and room:
                 closed = self.act(ev)
@@ -516,13 +526,26 @@ class MarketWatcher:
             worth = not log_only and ev["at_stake_usd"] >= max(self.s.watch_value_ratio * cost, floor)
             affordable = self.spent["usd"] + cost <= self.s.watch_budget_usd
             ev.update(review_cost_usd=round(cost, 4), worth_a_review=worth, within_budget=affordable)
-            journal.write("watcher", event=ev["kind"], **{k: v for k, v in ev.items() if k != "kind"})
+            # Journal each event once per 10 minutes, or again as soon as it has grown 50%: a 0.7% move builds
+            # through 0.3% first, and the smaller reading must not hide the larger one.
+            size = float(ev.get("move_pct") or ev.get("liquidated_usd") or ev.get("liquidated_5m_usd") or abs(ev.get("flow_z") or 0) or ev.get("at_stake_usd") or 0)
+            seen = self.last_logged.get(key)
+            if ev.get("acted") or worth or not seen or now - seen[0] >= 600 or size >= 1.5 * seen[1]:
+                journal.write("watcher", event=ev["kind"], **{k: v for k, v in ev.items() if k != "kind"})
+                self.last_logged[key] = (now, size)
             if ev.get("acted"):
+                self.last_event[key] = now
                 continue
             if worth and affordable and best is None:
                 best = ev
+                self.last_event[key] = now  # only a review or an action starts the ten-minute quiet period
             elif worth and not affordable:
                 self.log(f"watcher: {ev['what']}; worth a review but today's ${self.s.watch_budget_usd:.2f} budget is spent")
+        try:
+            st = self.pilot.runner.state
+            st["watcher"] = {"acted": self.acted, "spent": self.spent}
+        except Exception:
+            pass
         if done:
             # Tell the manager what the code just did, whatever the budget says: it must know its book changed.
             self.spent["usd"] += cost
