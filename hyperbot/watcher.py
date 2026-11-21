@@ -485,7 +485,13 @@ class MarketWatcher:
             with self.book.lock:
                 q = self.book.px.get((venue, coin))
                 last = q[-1] if q else None
-            if last and now - last[0] <= 30:
+                heard = self.book.heard.get(venue, 0)
+                since = self.book.reconnected.get(venue, 0.0)
+            if not last:
+                continue
+            # Quotes only arrive when the best bid or ask changes, so a quiet coin's last quote can be minutes old
+            # and still be the price, as long as the connection has been alive since it came in.
+            if now - last[0] <= 30 or (now - heard <= 10 and last[0] >= since):
                 return last[1]
         return None
 
@@ -511,7 +517,7 @@ class MarketWatcher:
         stops = {(a["coin"], a["interval"], a["strategy"]): float(a.get("stop_loss_pct") or 0) for a in pb.get("allocations", []) if a.get("sprint")}
         out = []
         for coin, pos in self.positions().items():
-            px = self.live_price(coin, now)
+            px = self.live_price(coin, now) or pos.mark_px  # the exchange's mark (at most 15s old) if no live quote
             if not px or not pos.entry_px:
                 continue
             side = 1 if pos.size > 0 else -1

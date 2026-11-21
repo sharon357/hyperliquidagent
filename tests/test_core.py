@@ -1732,6 +1732,17 @@ def test_watcher_reports_a_small_winner_since_a_sprint_does_not_depend_on_its_si
     assert ev and ev["kind"] == "winner" and ev["coin"] == "PONS"
 
 
+def test_watcher_sees_a_winner_whose_quote_has_not_changed_for_minutes(tmp_path):
+    # a thin coin: its best bid/ask last changed 5 minutes ago, but the connection is alive
+    w, journal = _watcher(tmp_path, {"PONS": Position("PONS", -600.0, 0.0924, 0.0887)})
+    w._equity = 500.0
+    then = _feed(w, "hl", "PONS", [0.0924] * 5 + [0.0887])
+    now = then + 300
+    w.book.heard["hl"] = int(now)  # other coins keep the feed alive
+    ev = w.decide(now)
+    assert ev and ev["kind"] == "winner" and ev["coin"] == "PONS"
+
+
 def test_ai_cost_uses_off_peak_prices():
     from datetime import datetime, timezone
 
