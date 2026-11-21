@@ -1520,10 +1520,11 @@ def test_sprints_together_risk_at_most_the_total(stack, monkeypatch):
     monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
     runner = auto.PortfolioRunner(s, ex)
     coins = ["BTC", "ETH", "SOL", "DOGE"]
-    pb = {"allocations": [{"coin": c, "interval": "1h", "strategy": "y", "params": {}, "weight": 0.1, "stop_loss_pct": 1.0, "sprint": True} for c in coins]}
+    pb = {"allocations": [{"coin": c, "interval": "1h", "strategy": "y", "params": {}, "weight": 0.1, "stop_loss_pct": 1.0, "sprint": True} for c in coins]
+          + [{"coin": c, "interval": "4h", "strategy": "x", "params": {}, "weight": 0.1, "stop_loss_pct": 5.0} for c in coins]}  # each has a base leg
     pos = {c: Position(c, 10.0, 100.0, 102.0) for c in coins}
     t = runner.targets(pb, positions=pos)
-    risk = sum(abs(t[c]["fraction"]) * 1.0 for c in coins)  # fraction x stop% = % of equity at risk
+    risk = sum(abs(t[c]["fraction"] - 0.1) * 1.0 for c in coins)  # the sprint part x its stop% = % of equity at risk
     assert risk == pytest.approx(s.sprint_total_risk_pct)  # four sprints at 3% each scaled down to 9% in all
 
 
@@ -1547,7 +1548,7 @@ def test_watcher_reports_a_winner_once_and_a_sprint_turning_against_us(tmp_path)
     assert w.decide(now + 700) is None and not w.wake.is_set()  # the same position is reported once
     # a sprint is now running on it (no saved playbook, so its stop is the 3% maximum): price runs to 102, then
     # falls back 1.6%, more than half the stop
-    w.pilot.runner.state["sprints"] = {"BTC|1h|x": {"since": now}}
+    w.pilot.runner.state["sprints"] = {"BTC|1h|x": {"on": True, "since": now, "start_px": 101.2}}
     _feed(w, "hl", "BTC", [102.0], start=int(now + 701))
     w.events(now + 701)
     later = _feed(w, "hl", "BTC", [100.4], start=int(now + 702))
@@ -1602,6 +1603,65 @@ def test_watcher_cuts_a_sprint_that_turns_hard_against_us(stack, monkeypatch):
     left = broker.account().positions["BTC"].notional
     assert left < big * broker.account().equity * 0.5 and left > 0  # back to the base position, not closed
     assert "CUT the sprint on BTC" in runner.watcher_event
+
+
+def _sprint_book(s, monkeypatch, auto, base_sig=1.0):
+    s.core_coins, s.max_position_pct = ["BTC"], 1000.0
+    signals = {"x": base_sig, "y": 1.0}
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(signals[name]))
+    pb = {"allocations": [
+        {"coin": "BTC", "interval": "4h", "strategy": "x", "params": {}, "weight": 1.0, "stop_loss_pct": 5.0},
+        {"coin": "BTC", "interval": "1h", "strategy": "y", "params": {}, "weight": 0.1, "stop_loss_pct": 0.5, "take_profit_pct": 2.0, "sprint": True},
+    ]}
+    return pb, signals
+
+
+def test_audit4_sprint_does_not_flap_when_the_average_entry_moves(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    pb, _ = _sprint_book(s, monkeypatch, auto)
+    runner = auto.PortfolioRunner(s, ex)
+    t1 = runner.targets(pb, positions={"BTC": Position("BTC", 10.0, 100.0, 101.2)})["BTC"]
+    assert t1["sprint"]
+    # the sprint filled: the position is bigger and its average entry is now 101.04, only +0.16%
+    t2 = runner.targets(pb, positions={"BTC": Position("BTC", 70.0, 101.04, 101.2)})["BTC"]
+    assert t2["sprint"] and t2["fraction"] == pytest.approx(t1["fraction"])  # still on: judged from its own start
+    assert t2["sprint_stop_px"] == pytest.approx(101.2 * (1 - 0.005))  # stop from the start price, not the average
+
+
+def test_audit4_sprint_never_adds_while_the_strategy_exits(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    pb, signals = _sprint_book(s, monkeypatch, auto, base_sig=0.0)  # the base leg wants flat
+    t = auto.PortfolioRunner(s, ex).targets(pb, positions={"BTC": Position("BTC", 10.0, 100.0, 101.5)})
+    assert not t.get("BTC", {}).get("sprint")
+
+
+def test_audit4_sprint_respects_the_bank_and_ends_at_its_take_profit(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    pb, _ = _sprint_book(s, monkeypatch, auto)
+    runner = auto.PortfolioRunner(s, ex)
+    full = runner.targets(pb, positions={"BTC": Position("BTC", 10.0, 100.0, 101.2)})["BTC"]["fraction"]
+    runner.state["bank_factor"] = {"BTC": 0.5}
+    half = runner.targets(pb, positions={"BTC": Position("BTC", 10.0, 100.0, 101.2)})["BTC"]["fraction"]
+    assert half == pytest.approx(full * 0.5)  # the sprint is banked down with the rest of the coin
+    runner.state.pop("bank_factor")
+    ended = runner.targets(pb, positions={"BTC": Position("BTC", 70.0, 101.04, 103.3)})["BTC"]  # +2.07% from its start
+    assert not ended.get("sprint") and ended["sprint_ended"] == "take-profit reached"
+    assert not runner.targets(pb, positions={"BTC": Position("BTC", 70.0, 101.04, 103.3)})["BTC"].get("sprint")  # stays off
+
+
+def test_audit4_watcher_ignores_sprints_that_are_not_running(tmp_path):
+    w, journal = _watcher(tmp_path, {"BTC": Position("BTC", 20.0, 100.0, 100.0)})
+    w.pilot.runner.state["sprints"] = {"BTC|1h|x": {"on": False, "done": "time limit", "start_px": 101.0}}
+    now = _feed(w, "hl", "BTC", [100.0] * 5 + [103.0])  # +3%: a winner, and no running sprint
+    kinds = {e["kind"] for e in w.sprint_events(now)}
+    assert kinds == {"winner"}
 
 
 def test_ai_cost_uses_off_peak_prices():

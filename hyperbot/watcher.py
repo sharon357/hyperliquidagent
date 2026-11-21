@@ -220,7 +220,11 @@ class MarketWatcher:
         self.last_event: dict[tuple[str, str], float] = {}  # (coin, kind) -> when it last caused an action or a review
         self.last_logged: dict[tuple[str, str], tuple[float, float]] = {}
         self.sprint_best: dict[str, float] = {}  # best price since each coin's sprint began
-        self.winners_seen: set[str] = set()  # positions already reported as winners (coin|entry)  # (coin, kind) -> (when, size) last journalled
+        self.sprint_start: dict[str, float] = {}
+        try:
+            self.winners_seen: set[str] = set((pilot.runner.state.get("watcher", {}) or {}).get("winners", []))  # survives restarts
+        except Exception:
+            self.winners_seen = set()  # (coin, kind) -> (when, size) last journalled
         self.spent = (getattr(getattr(pilot, "runner", None), "state", {}) or {}).get("watcher", {}).get("spent") or {"day": "", "usd": 0.0}
         self.coins: list[str] = []
         self._positions: dict = {}
@@ -512,7 +516,7 @@ class MarketWatcher:
                 continue
             side = 1 if pos.size > 0 else -1
             profit_pct = side * (px / pos.entry_px - 1) * 100
-            active = [k for k in sprints if k.split("|")[0] == coin]
+            active = [k for k, v in sprints.items() if k.split("|")[0] == coin and v.get("on")]
             if not active:
                 if profit_pct >= self.s.sprint_min_profit_pct:
                     out.append({
@@ -523,6 +527,9 @@ class MarketWatcher:
                                 f"a winner with no sprint on it. Decide whether to press it with a sprint and at what risk",
                     })
                 continue
+            start_px = max((float(sprints[k].get("start_px") or 0) for k in active), default=0.0) or px
+            if self.sprint_start.get(coin) != start_px:  # a new press: its best starts at its start
+                self.sprint_start[coin], self.sprint_best[coin] = start_px, start_px
             best = self.sprint_best.setdefault(coin, px)
             best = max(best, px) if side > 0 else min(best, px)
             self.sprint_best[coin] = best
@@ -531,8 +538,9 @@ class MarketWatcher:
             flow_z, flow_net = self.book.flow_z("bn", coin, 60, now)
             if flow_z is None:
                 flow_z, flow_net = self.book.flow_z("hl", coin, 60, now)
-            hard_flow = flow_z is not None and -side * flow_z >= 5 and -side * flow_net > 0
-            if given_back >= 0.75 * stop or (hard_flow and given_back > 0):
+            # A 5-sigma flow reading is routine on the majors; a cut needs an extreme burst AND a real give-back.
+            hard_flow = flow_z is not None and -side * flow_z >= 10 and -side * flow_net > 0
+            if given_back >= 0.75 * stop or (hard_flow and given_back >= 0.25 * stop):
                 out.append({
                     "kind": "sprint_cut", "coin": coin, "given_back_pct": round(given_back, 2), "stop_pct": stop,
                     "flow_z": None if flow_z is None else round(flow_z, 1), "keys": active, "always_review": True,
@@ -550,8 +558,9 @@ class MarketWatcher:
                             f"{profit_pct:+.2f}% from entry. Decide now: hold the press, cut it, or close",
                 })
         for coin in list(self.sprint_best):
-            if not any(k.split("|")[0] == coin for k in sprints):
+            if not any(k.split("|")[0] == coin and v.get("on") for k, v in sprints.items()):
                 self.sprint_best.pop(coin, None)
+                self.sprint_start.pop(coin, None)
         return out
 
     def cut_sprint(self, ev: dict) -> bool:
@@ -565,15 +574,19 @@ class MarketWatcher:
             try:
                 pb = load_playbook(self.s) or {"allocations": []}
                 acct = self.pilot.executor.account()
-                t = runner.targets(pb, positions=acct.positions).get(ev["coin"], {"fraction": 0.0, "stop_loss_pct": None})
+                # A read-only look (no stored state moves); the cut sprints above are already excluded from it.
+                t = runner.targets(pb, commit=False, positions=acct.positions).get(ev["coin"], {"fraction": 0.0, "stop_loss_pct": None})
                 pos = acct.positions.get(ev["coin"])
                 target = t["fraction"] * acct.equity
-                if pos and abs(target) < abs(pos.notional):  # only ever smaller
-                    res = self.pilot.executor.set_target(ev["coin"], target, stop_loss_pct=t.get("stop_loss_pct") or None,
-                                                         source="watcher", reason=f"watcher: {ev['what']}")
+                if t.get("unknown"):
+                    ok = False  # the base signal is unavailable: never sell the base on missing data; retry shortly
+                elif pos and abs(target) < abs(pos.notional) and (target == 0 or (target > 0) == (pos.notional > 0)):
+                    # Only ever smaller; no stop given, so the existing (tight) stop is kept on what is left.
+                    res = self.pilot.executor.set_target(ev["coin"], target, source="watcher", reason=f"watcher: {ev['what']}")
                     ok = res.get("status") == "executed"
                 else:
                     ok = True
+                self._positions_at = 0.0
             except Exception as e:
                 ok = False
                 self.pilot.executor.journal.write("error", coin=ev["coin"], error=f"sprint cut failed: {type(e).__name__}: {e}")
@@ -657,7 +670,10 @@ class MarketWatcher:
             # Worth a review only if the money at stake is several times its cost AND a meaningful share of the
             # account (routine BTC liquidation bursts on a small position are not worth waking the manager for).
             floor = self.s.watch_min_stake_pct / 100 * float(getattr(self, "_equity", 0.0) or 0.0)
-            worth = ev.get("always_review") or (not log_only and ev["at_stake_usd"] >= max(self.s.watch_value_ratio * cost, floor))
+            if ev.get("always_review"):
+                worth = ev["kind"] != "winner" or ev["at_stake_usd"] >= floor  # a $0.26 winner is not worth a review
+            else:
+                worth = not log_only and ev["at_stake_usd"] >= max(self.s.watch_value_ratio * cost, floor)
             affordable = self.spent["usd"] + cost <= self.s.watch_budget_usd
             ev.update(review_cost_usd=round(cost, 4), worth_a_review=worth, within_budget=affordable)
             # Journal each event once per 10 minutes, or again as soon as it has grown 50%: a 0.7% move builds
@@ -676,6 +692,10 @@ class MarketWatcher:
                 self.last_event[key] = now
                 if ev["kind"] == "winner" and affordable:
                     self.winners_seen.add(ev["dedupe"])
+                    try:
+                        self.pilot.runner.state.setdefault("watcher", {})["winners"] = sorted(self.winners_seen)[-200:]
+                    except Exception:
+                        pass
                 if affordable and best is None:
                     best = ev
                 elif not affordable:
@@ -688,7 +708,7 @@ class MarketWatcher:
         if done:
             # Tell the manager what the code just did, whatever the budget says: it must know its book changed.
             self.spent["usd"] += cost
-            self.pilot.runner.watcher_event = (
+            self._post_event(
                 "the watcher acted: " + "; ".join(f"{'CUT the sprint on' if e['kind'] == 'sprint_cut' else 'CLOSED'} {e['coin']} ({e['what']})" for e in done)
                 + f". This is the tested rule for trend trades hit by a fast move; that side of each coin is shut for "
                 f"{self.s.watch_act_hours:g}h. Decide what the freed capital should do and whether the rest of the book is still right"
@@ -699,7 +719,7 @@ class MarketWatcher:
         if best:
             self.spent["usd"] += best["review_cost_usd"]
             others = [e["what"] for e in evs if e is not best and e.get("worth_a_review")]
-            self.pilot.runner.watcher_event = (
+            self._post_event(
                 f"{best['what']}. About ${best['at_stake_usd']:.2f} is at stake against a review costing ${best['review_cost_usd']:.3f}"
                 + (f". Also: {'; '.join(others)}" if others else "")
             )
@@ -833,6 +853,12 @@ class MarketWatcher:
     def market_context(self) -> dict:
         m = {k: v for k, v in self.market.items() if k != "funding_by_venue_annual_pct"}
         return m
+
+    def _post_event(self, text: str) -> None:
+        """Hand an event to the autopilot; if one is already waiting for the review, add to it instead of replacing it."""
+        runner = self.pilot.runner
+        pending = getattr(runner, "watcher_event", None)
+        runner.watcher_event = f"{pending}; ALSO: {text}" if pending else text
 
     def run(self) -> None:
         threading.Thread(target=self._run_streams, daemon=True, name="watcher-streams").start()
