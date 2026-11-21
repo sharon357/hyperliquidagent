@@ -696,13 +696,14 @@ def record(
     coins: str = typer.Option("BTC,ETH,SOL,HYPE,XRP,DOGE,SUI,ZEC", "--coins", help="Comma-separated perps to record"),
     out: Path = typer.Option(Path("data/book"), "--out", help="Folder for the hourly .jsonl.gz files"),
     levels: int = typer.Option(20, "--levels", help="Order-book levels kept per side (the exchange sends 20)"),
+    binance: bool = typer.Option(True, "--binance/--no-binance", help="Also record Binance futures for the same coins (blocked from US IPs)"),
 ):
     """Record the live order book and trades (public data, no key, no trading) for order-book research."""
     from .recorder import record as run_recorder
 
     names = [c.strip() for c in coins.split(",") if c.strip()]
     try:
-        run_recorder(names, out, levels=levels, log=console.log)
+        run_recorder(names, out, levels=levels, log=console.log, binance=binance)
     except KeyboardInterrupt:
         console.log("stopped")
 

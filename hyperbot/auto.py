@@ -374,6 +374,7 @@ class PortfolioRunner:
         self.path = Path(settings.state_dir) / "auto_state.json"
         self.state = _read(self.path) or {"applied": {}, "blocked": {}}
         self.review_requested: str | None = None  # set when a stop, target or time limit closes a position
+        self.owner_review: str | None = None  # set through the API when the owner asks for a review now
 
     def _day_state(self) -> dict:
         """Today's record for the day-trading sleeve. Profit restarts at each UTC midnight; open exposure carries over."""
@@ -1104,6 +1105,7 @@ class AutoPilot:
         self.last_review_profit: float | None = None  # equity minus deposits at the last review of any kind
         self.last_event_review = 0.0
         self.event_cooldown = 30 * 60  # at most one unscheduled review per half hour
+        self.last_owner_review = 0.0
         self._agent: PortfolioAgent | None = None
         universe.restore(settings)
 
@@ -1130,6 +1132,13 @@ class AutoPilot:
         "Work out what drove it and whether the reasons for the open trades still hold, then decide: bank some or all "
         "of a gain, cut what is not working, move stops, change sizes, or leave everything alone. Leaving it alone is "
         "the right answer when the thesis is intact and the move is ordinary noise; do not trade just because you were asked. "
+    )
+
+    OWNER_REVIEW_GAP = 10 * 60  # reviews on request: at most one per ten minutes, each costs real money
+    OWNER_ASK = (
+        "The owner wants to see your current thinking. Review the account, your track record and the market as you "
+        "would on a schedule, and make whatever change the evidence supports, including none. Explain your decision "
+        "plainly in the report: they will read it. "
     )
 
     def _bank(self, equity: float, profit: float) -> str:
@@ -1297,7 +1306,19 @@ class AutoPilot:
             if abs(move) >= self.s.review_move_pct:
                 event = f"the account has {'gained' if move > 0 else 'lost'} {abs(move):.1f}% of its equity (now ${equity:,.2f}) since your last review"
                 ask = self.MOVE_ASK
-        if event and time.time() - self.last_event_review >= self.event_cooldown:
+        asked, self.runner.owner_review = self.runner.owner_review, None
+        if asked and time.time() - self.last_owner_review < self.OWNER_REVIEW_GAP:
+            asked = None  # a review the owner asked for ran a few minutes ago: don't pay for another yet
+        if asked:
+            # The owner wants to see a decision now. Same review as a scheduled one, outside every cooldown.
+            self.last_owner_review = time.time()
+            self.last_review = time.time()
+            self.last_review_equity, self.last_review_profit = equity, profit
+            self.log(f"the owner asked for a review ({asked}): reviewing now")
+            self.manage(card, False, event=f"the owner asked for a review now: {asked}", ask=self.OWNER_ASK)
+            with self.lock:
+                results = self.runner.step(load_playbook(self.s))
+        elif event and time.time() - self.last_event_review >= self.event_cooldown:
             # Something happened that the manager did not choose: decide straight away what comes
             # next instead of waiting for the scheduled review.
             self.last_event_review = time.time()

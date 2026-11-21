@@ -12,7 +12,14 @@ per UTC hour (``<out>/<YYYYMMDD>/<HH>.jsonl.gz``). Three feeds per coin:
            list), then add or replace the levels in ``l`` by price (size 0 means removed).
     trade  {"t": ms, "ch": "trade", "c": "BTC", "s": "B", "px": .., "sz": .., "id": ..}
            side "B" means the aggressor bought.
-    gap    {"ch": "gap", "why": ..} marks a reconnect: the book before and after it is not continuous.
+    gap    {"ch": "gap", "src": .., "why": ..} marks a reconnect: the book before and after it is not continuous.
+
+Binance USDT-M futures for the same coins (free public streams, no key), prefixed bn_:
+    bn_bbo    best bid/ask [px, sz], sampled to at most one per coin every 100 ms
+    bn_d5     top 5 levels per side, every 100 ms
+    bn_trade  aggregated trades, side "B" = aggressor bought
+    bn_liq    liquidation orders, side "A" = a long was liquidated (forced sell)
+    bn_mark   mark price, index price and funding rate, once a second
 
 ``t`` is the exchange's timestamp in ms; ``rt`` is our receive time, kept to measure delay (the two
 clocks can differ by seconds, so use ``t`` for research). The slower ``l2Book`` feed (a snapshot
@@ -84,12 +91,13 @@ class HourlyWriter:
         self._fh = None
         self._last_flush = 0.0
         self.count = 0
+        self._lock = threading.Lock()  # several streams share one writer
 
     def _file_for(self, ms: int):
         d = datetime.fromtimestamp(ms / 1000, timezone.utc)
         key = (d.strftime("%Y%m%d"), d.strftime("%H"))
         if key != self._key:
-            self.close()
+            self._close()
             folder = self.out / key[0]
             folder.mkdir(parents=True, exist_ok=True)
             # Appending to a gzip file adds a new member; readers handle that transparently.
@@ -98,15 +106,21 @@ class HourlyWriter:
         return self._fh
 
     def write(self, rec: dict) -> None:
-        fh = self._file_for(rec.get("rt") or rec["t"])
-        fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
-        self.count += 1
-        now = time.time()
-        if now - self._last_flush >= self.flush_seconds:
-            fh.flush()
-            self._last_flush = now
+        line = json.dumps(rec, separators=(",", ":")) + "\n"
+        with self._lock:
+            fh = self._file_for(rec.get("rt") or rec["t"])
+            fh.write(line)
+            self.count += 1
+            now = time.time()
+            if now - self._last_flush >= self.flush_seconds:
+                fh.flush()
+                self._last_flush = now
 
     def close(self) -> None:
+        with self._lock:
+            self._close()
+
+    def _close(self) -> None:
         if self._fh is not None:
             self._fh.close()
             self._fh = None
@@ -122,55 +136,132 @@ def subscriptions(coins: list[str]) -> list[dict]:
     return subs
 
 
-def record(coins: list[str], out_dir: Path, levels: int = 20, url: str = WS_URL, log: Callable[[str], None] = print, stop: threading.Event | None = None) -> None:
-    """Stream and save until `stop` is set, reconnecting with backoff whenever the connection drops."""
+BINANCE_BOOK_URL = "wss://fstream.binance.com/public/stream?streams="  # book streams (Binance routing since March 2026)
+BINANCE_MARKET_URL = "wss://fstream.binance.com/market/stream?streams="  # trades and liquidations moved here
+
+
+def binance_symbol(coin: str) -> str:
+    """Hyperliquid coin name to Binance USDT-M perpetual symbol (kPEPE is 1000PEPEUSDT there)."""
+    if coin.startswith("k") and coin[1:].isupper():
+        return "1000" + coin[1:] + "USDT"
+    return coin.upper() + "USDT"
+
+
+class BinanceCompactor:
+    """Binance USDT-M futures stream messages to records named like the Hyperliquid ones, with a bn_ prefix.
+
+    Best bid/ask changes hundreds of times a second on BTC; it is sampled to at most one record per
+    coin every `bbo_ms` (the latest quote wins), which is plenty for a bot 150 ms or more away.
+    """
+
+    def __init__(self, coins: list[str], bbo_ms: int = 100):
+        self.coin_of = {binance_symbol(c): c for c in coins}
+        self.bbo_ms = bbo_ms
+        self._last_bbo: dict[str, int] = {}
+
+    def __call__(self, msg: dict, recv_ms: int | None = None) -> list[dict]:
+        d = msg.get("data") or {}
+        rt = recv_ms if recv_ms is not None else int(time.time() * 1000)
+        e = d.get("e")
+        if e == "forceOrder":
+            o = d.get("o") or {}
+            coin = self.coin_of.get(o.get("s"))
+            if not coin:
+                return []
+            # side is the liquidation order's side: SELL means a long was liquidated
+            return [{"t": int(o.get("T", d.get("E", rt))), "rt": rt, "ch": "bn_liq", "c": coin, "s": "A" if o.get("S") == "SELL" else "B",
+                     "px": float(o.get("ap") or o.get("p") or 0), "sz": float(o.get("z") or o.get("q") or 0)}]
+        coin = self.coin_of.get(d.get("s"))
+        if not coin:
+            return []
+        if e == "bookTicker":
+            t = int(d.get("T") or d.get("E") or rt)
+            if t - self._last_bbo.get(coin, 0) < self.bbo_ms:
+                return []
+            self._last_bbo[coin] = t
+            return [{"t": t, "rt": rt, "ch": "bn_bbo", "c": coin, "b": [float(d["b"]), float(d["B"])], "a": [float(d["a"]), float(d["A"])]}]
+        if e == "depthUpdate":  # the partial-depth stream sends its top levels whole each time
+            side = lambda rows: [[float(px), float(q)] for px, q in rows]
+            return [{"t": int(d.get("T") or d.get("E") or rt), "rt": rt, "ch": "bn_d5", "c": coin, "b": side(d.get("b", [])), "a": side(d.get("a", []))}]
+        if e == "markPriceUpdate":  # once a second: mark, index (spot basket) and the current funding rate
+            return [{"t": int(d.get("E") or rt), "rt": rt, "ch": "bn_mark", "c": coin, "mark": float(d["p"]), "index": float(d["i"]), "funding": float(d.get("r") or 0)}]
+        if e == "aggTrade":
+            # m = the buyer is the maker, so the aggressor sold
+            return [{"t": int(d["T"]), "rt": rt, "ch": "bn_trade", "c": coin, "s": "A" if d.get("m") else "B", "px": float(d["p"]), "sz": float(d["q"]), "id": d.get("a")}]
+        return []
+
+
+def _stream(name: str, url: str, opening: list, handle: Callable[[dict], list], writer: HourlyWriter, log, stop: threading.Event, ping: dict | None = None) -> None:
+    """Keep one websocket open until `stop`, writing what `handle` makes of each message; reconnect with backoff."""
     import websocket  # websocket-client, installed with hyperliquid-python-sdk
 
+    backoff = 1.0
+    while not stop.is_set():
+        ws = None
+        try:
+            ws = websocket.create_connection(url, timeout=30)
+            for m in opening:
+                ws.send(json.dumps(m))
+            log(f"{name}: connected")
+            backoff = 1.0
+            last_ping = time.time()
+            ws.settimeout(10)
+            while not stop.is_set():
+                if ping and time.time() - last_ping > 30:  # Hyperliquid drops connections idle for a minute
+                    ws.send(json.dumps(ping))
+                    last_ping = time.time()
+                try:
+                    raw = ws.recv()  # also answers the server's ping frames
+                except websocket.WebSocketTimeoutException:
+                    continue
+                if not raw:
+                    raise ConnectionError("empty frame")
+                for rec in handle(json.loads(raw)):
+                    writer.write(rec)
+        except Exception as e:
+            if stop.is_set():
+                break
+            now = int(time.time() * 1000)
+            writer.write({"t": now, "rt": now, "ch": "gap", "src": name, "why": f"{type(e).__name__}: {e}"[:200]})
+            log(f"{name}: connection lost ({type(e).__name__}: {e}); retrying in {backoff:.0f}s")
+            stop.wait(backoff)
+            backoff = min(backoff * 2, 60.0)
+        finally:
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+
+
+def record(coins: list[str], out_dir: Path, levels: int = 20, url: str = WS_URL, log: Callable[[str], None] = print,
+           stop: threading.Event | None = None, binance: bool = True) -> None:
+    """Stream and save Hyperliquid (and, unless turned off, Binance futures) until `stop` is set."""
     stop = stop or threading.Event()
     writer = HourlyWriter(out_dir)
-    backoff, started = 1.0, time.time()
-    last_report = time.time()
+    jobs = [("hyperliquid", url, subscriptions(coins), lambda m: compact(m, levels), {"method": "ping"})]
+    if binance:
+        bn = BinanceCompactor(coins)
+        syms = [binance_symbol(c).lower() for c in coins]
+        jobs.append(("binance-book", BINANCE_BOOK_URL + "/".join(f"{x}@bookTicker/{x}@depth5@100ms" for x in syms), [], bn, None))
+        jobs.append(("binance-trades", BINANCE_MARKET_URL + "/".join(f"{x}@aggTrade/{x}@forceOrder/{x}@markPrice@1s" for x in syms), [], bn, None))
+    threads = [threading.Thread(target=_stream, args=(n, u, o, h, writer, log, stop, p), daemon=True, name=n) for n, u, o, h, p in jobs]
+    log(f"recording {len(coins)} coins ({', '.join(coins)}) from {', '.join(j[0] for j in jobs)}")
+    for t in threads:
+        t.start()
+    started = last = time.time()
     try:
-        while not stop.is_set():
-            ws = None
-            try:
-                ws = websocket.create_connection(url, timeout=30)
-                for s in subscriptions(coins):
-                    ws.send(json.dumps(s))
-                log(f"connected, recording {len(coins)} coins: {', '.join(coins)}")
-                backoff = 1.0
-                last_ping = time.time()
-                ws.settimeout(10)
-                while not stop.is_set():
-                    if time.time() - last_ping > 30:  # the server drops connections idle for a minute
-                        ws.send(json.dumps({"method": "ping"}))
-                        last_ping = time.time()
-                    try:
-                        raw = ws.recv()
-                    except websocket.WebSocketTimeoutException:
-                        continue
-                    if not raw:
-                        raise ConnectionError("empty frame")
-                    for rec in compact(json.loads(raw), levels):
-                        writer.write(rec)
-                    if time.time() - last_report > 600:
-                        log(f"{writer.count:,} records in {(time.time() - started) / 3600:.1f}h")
-                        last_report = time.time()
-            except Exception as e:
-                if stop.is_set():
-                    break
-                now = int(time.time() * 1000)
-                writer.write({"t": now, "rt": now, "ch": "gap", "why": f"{type(e).__name__}: {e}"[:200]})
-                log(f"connection lost ({type(e).__name__}: {e}); retrying in {backoff:.0f}s")
-                stop.wait(backoff)
-                backoff = min(backoff * 2, 60.0)
-            finally:
-                if ws is not None:
-                    try:
-                        ws.close()
-                    except Exception:
-                        pass
+        while not stop.is_set() and any(t.is_alive() for t in threads):
+            stop.wait(5)
+            if time.time() - last > 600:
+                log(f"{writer.count:,} records in {(time.time() - started) / 3600:.1f}h")
+                last = time.time()
+    except KeyboardInterrupt:
+        stop.set()
     finally:
+        stop.set()
+        for t in threads:
+            t.join(15)
         writer.close()
 
 

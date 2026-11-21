@@ -37,6 +37,7 @@ OPERATIONS: dict[str, tuple[bool, str, dict[str, str]]] = {
     "set_target": (True, "Trade so a coin holds target_usd of signed notional (positive long, negative short, 0 flat). The risk engine may shrink or reject it.", {"coin": "e.g. BTC", "target_usd": "signed USD", "stop_loss_pct": "percent from the current price", "take_profit_pct": "percent, 0 for none", "reason": "why"}),
     "close": (True, "Close a coin's whole position.", {"coin": "e.g. BTC", "reason": "why"}),
     "set_playbook": (True, "Replace the autopilot's playbook (it takes effect while `hyperbot auto` is running).", {"allocations": "list of {coin, interval, strategy, weight, stop_loss_pct}", "risk_scale": "0 to 1", "rationale": "why"}),
+    "review_now": (True, "Ask the AI manager to review the account at the next tick (within about a minute) and write a report you can read with `journal`. At most one every 10 minutes; each costs about 10-12 cents.", {"note": "optional: what you want it to look at"}),
     "kill": (True, "Emergency stop: close every position and block new ones until `resume`.", {}),
     "resume": (True, "Clear a halt and restart drawdown tracking.", {}),
 }
@@ -104,6 +105,11 @@ class Service:
 
     def _op_sentiment(self, a):
         return self.tools.tool_get_sentiment(a)
+
+    def _op_review_now(self, a):
+        runner = self.tools.runner
+        runner.owner_review = str(a.get("note") or "no particular question")[:300]
+        return {"status": "requested", "note": "the autopilot reviews at its next tick; read the result with the journal operation (kind manager_cycle) in a few minutes"}
 
     def _op_strategies(self, a):
         return {n: {"description": c.description, "defaults": c.defaults} for n, c in REGISTRY.items()}

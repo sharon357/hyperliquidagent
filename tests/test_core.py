@@ -406,6 +406,40 @@ def test_portfolio_runner_follows_signals_and_blocks_after_stop(stack, monkeypat
     assert not broker.account().positions
 
 
+def test_owner_can_ask_for_a_review_through_the_api(stack, monkeypatch):
+    from hyperbot import auto
+    from hyperbot.service import Service
+
+    s, data, broker, ex = stack
+    card = _card([{"coin": "BTC", "interval": "4h", "strategy": "tsmom", "oos_sharpe": 1.5}])
+    card["generated"] = auto.utc_now().isoformat()
+    monkeypatch.setattr(auto, "load_scorecard", lambda s_: card)
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    reviews = []
+    original = pilot.manage
+    monkeypatch.setattr(pilot, "manage", lambda c, fresh, event="", **k: (reviews.append(event), original(c, fresh, event, **k))[1])
+    svc = Service(s, executor=ex, runner=pilot.runner)
+
+    pilot.tick()
+    assert reviews == [""]  # the first, routine review
+    pilot.tick()
+    assert len(reviews) == 1
+
+    assert svc.call("review_now", {"note": "is BTC still a short?"})["status"] == "requested"
+    pilot.tick()
+    assert len(reviews) == 2 and "owner asked" in reviews[1] and "BTC still a short" in reviews[1]
+
+    svc.call("review_now", {})  # again straight away: capped, no second paid review
+    pilot.tick()
+    assert len(reviews) == 2
+    pilot.last_owner_review -= auto.AutoPilot.OWNER_REVIEW_GAP + 1
+    svc.call("review_now", {})
+    pilot.tick()
+    assert len(reviews) == 3
+
+
 def test_stop_out_cooldown_survives_a_new_playbook(stack, monkeypatch):
     from hyperbot import auto
 
@@ -698,6 +732,27 @@ def test_recorder_reads_best_price_and_compressed_book_diffs():
     rec = compact({"channel": "l2", "data": {"c": packed}}, recv_ms=10)[0]
     assert rec == {"t": 9, "rt": 10, "ch": "l2d", "c": "ETH", "l": [[[10.5, 3.0]], []], "r": [[0], []]}
     assert compact({"channel": "l2", "data": {"u": diff}}, recv_ms=10)[0] == rec
+
+
+def test_recorder_reads_binance_futures_streams():
+    from hyperbot.recorder import BinanceCompactor, binance_symbol
+
+    assert binance_symbol("BTC") == "BTCUSDT" and binance_symbol("kPEPE") == "1000PEPEUSDT"
+    bn = BinanceCompactor(["BTC", "kPEPE"], bbo_ms=100)
+    tick = lambda T, b: {"stream": "btcusdt@bookTicker", "data": {"e": "bookTicker", "s": "BTCUSDT", "b": str(b), "B": "1", "a": str(b + 1), "A": "2", "T": T, "E": T}}
+    first = bn(tick(1000, 100), recv_ms=1001)
+    assert first == [{"t": 1000, "rt": 1001, "ch": "bn_bbo", "c": "BTC", "b": [100.0, 1.0], "a": [101.0, 2.0]}]
+    assert bn(tick(1050, 101)) == []  # within 100 ms of the last sample
+    assert bn(tick(1100, 102))[0]["b"][0] == 102.0
+    trade = {"data": {"e": "aggTrade", "s": "1000PEPEUSDT", "p": "0.01", "q": "500", "T": 5, "m": True, "a": 9}}
+    assert bn(trade, recv_ms=6) == [{"t": 5, "rt": 6, "ch": "bn_trade", "c": "kPEPE", "s": "A", "px": 0.01, "sz": 500.0, "id": 9}]
+    liq = {"data": {"e": "forceOrder", "E": 7, "o": {"s": "BTCUSDT", "S": "SELL", "ap": "99", "z": "0.5", "T": 7}}}
+    assert bn(liq, recv_ms=8)[0] == {"t": 7, "rt": 8, "ch": "bn_liq", "c": "BTC", "s": "A", "px": 99.0, "sz": 0.5}
+    depth = {"data": {"e": "depthUpdate", "s": "BTCUSDT", "T": 9, "b": [["100", "1"]], "a": [["101", "2"]]}}
+    assert bn(depth, recv_ms=10)[0] == {"t": 9, "rt": 10, "ch": "bn_d5", "c": "BTC", "b": [[100.0, 1.0]], "a": [[101.0, 2.0]]}
+    assert bn({"data": {"e": "aggTrade", "s": "DOGEUSDT", "p": "1", "q": "1", "T": 1}}) == []  # not a recorded coin
+    mark = {"data": {"e": "markPriceUpdate", "E": 11, "s": "BTCUSDT", "p": "100.5", "i": "100.4", "r": "0.0001"}}
+    assert bn(mark, recv_ms=12)[0] == {"t": 11, "rt": 12, "ch": "bn_mark", "c": "BTC", "mark": 100.5, "index": 100.4, "funding": 0.0001}
 
 
 # ------------------------------------------------------------------ AI cost and net profit
