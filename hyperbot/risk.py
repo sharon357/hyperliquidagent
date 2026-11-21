@@ -338,6 +338,13 @@ class RiskManager:
                 else "none"
             ),
             "limits_set_by": "the AI manager, inside fixed outer bounds" if s.ai_sets_limits else "the owner (fixed: the AI manager cannot change them)",
+            "shadow_maker": (
+                f"post-only entries on {', '.join(s.shadow_maker_coins)} would have saved ${float(self.state.get('shadow_saved_usd', 0.0)):.2f} "
+                f"over {int(self.state.get('shadow_n', 0))} trades ({int(self.state.get('shadow_filled', 0))} would have filled within {s.shadow_maker_wait_s:g}s); "
+                "log only, no orders"
+                if s.shadow_maker
+                else "off"
+            ),
             "rebalance_band": f"resizes smaller than {s.rebalance_band:.0%} of the position are skipped; fees saved so far ${float(self.state.get('band_fees_saved_usd', 0.0)):.2f} over {int(self.state.get('band_skips', 0))} skips",
             "autopilot_exposure_multiplier": s.exposure_multiplier,
         }
@@ -390,6 +397,9 @@ class Executor:
         self.risk = risk
         self.journal = journal
         self.dry_run = dry_run
+        from .shadow import ShadowMaker
+
+        self.shadow = ShadowMaker(settings, broker, risk, journal)
 
     def _note_band_skip(self, coin: str, target: float, delta: float) -> None:
         """Count the fees a skipped resize saved (inside the no-trade band). Each new target counts once,
@@ -505,12 +515,18 @@ class Executor:
                     return result
                 if flip:
                     self.broker.set_leverage(coin, int(s.max_leverage))
+                    shadow = self.shadow.before(coin, 1 if target > 0 else -1, mid) if self.shadow.applies(coin, source) else None
                     fills.append(self.broker.market(coin, target / mid))
+                    if shadow and fills[-1].ok:
+                        self.shadow.after(shadow, fills[-1].price, target)
             elif abs(target) < abs(cur):
                 fills.append(self.broker.market(coin, delta / mid, reduce_only=True))
             else:
                 self.broker.set_leverage(coin, int(s.max_leverage))
+                shadow = self.shadow.before(coin, 1 if delta > 0 else -1, mid) if self.shadow.applies(coin, source) else None
                 fills.append(self.broker.market(coin, delta / mid))
+                if shadow and fills[-1].ok:
+                    self.shadow.after(shadow, fills[-1].price, delta)
             failed = [f for f in fills if not f.ok]
             if failed and len(failed) == len(fills):
                 result.update(status="error", error=failed[0].error)

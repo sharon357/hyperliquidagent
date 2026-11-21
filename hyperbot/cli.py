@@ -757,6 +757,13 @@ def serve(
     import threading
     import time
 
+    if os.getenv("HL_ROLE", "").strip().lower() == "recorder":
+        # The same image runs the order-book recorder as its own service (no key, no trading).
+        from .recorder_service import run as run_recorder_service
+
+        run_recorder_service(log=console.log)
+        return
+
     import uvicorn
 
     from .api import create_app

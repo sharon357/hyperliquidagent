@@ -51,6 +51,10 @@ class Settings:
 
     # --- costs (used by the backtester and the paper broker)
     taker_fee: float = 0.00045  # 0.045 % per side
+    maker_fee: float = 0.00015  # 0.015 % per side (resting orders)
+    shadow_maker: bool = True  # log what post-only entries would have done (never places an order)
+    shadow_maker_coins: list[str] = field(default_factory=lambda: ["BTC", "ETH", "SOL", "HYPE"])
+    shadow_maker_wait_s: float = 10.0  # how long the shadow order rests before falling back to a market order
     slippage_bps: float = 2.0
     live_slippage: float = 0.01  # max slippage tolerated on live market orders
     paper_equity: float = 10_000.0
@@ -159,6 +163,10 @@ def load_settings(env_file: str | None = None) -> Settings:
         data_dir=Path(os.getenv("HL_DATA_DIR", "data")),
         reports_dir=Path(os.getenv("HL_REPORTS_DIR", "reports")),
         taker_fee=_float("HL_TAKER_FEE", d.taker_fee),
+        maker_fee=_float("HL_MAKER_FEE", d.maker_fee),
+        shadow_maker=_bool("HL_SHADOW_MAKER", d.shadow_maker),
+        shadow_maker_coins=[c.strip().upper() if not c.strip().startswith("k") else c.strip() for c in os.getenv("HL_SHADOW_MAKER_COINS", "BTC,ETH,SOL,HYPE").split(",") if c.strip()],
+        shadow_maker_wait_s=min(max(_float("HL_SHADOW_MAKER_WAIT_S", d.shadow_maker_wait_s), 1.0), 120.0),
         slippage_bps=_float("HL_SLIPPAGE_BPS", d.slippage_bps),
         live_slippage=_float("HL_LIVE_SLIPPAGE", d.live_slippage),
         paper_equity=_float("HL_PAPER_EQUITY", d.paper_equity),

@@ -237,6 +237,47 @@ def test_manager_cannot_see_or_use_the_limits_tool_when_the_owner_fixed_them(sta
     assert "set_risk_limits" in {t["name"] for t in agent2.tool_defs}
 
 
+def test_shadow_maker_scores_a_resting_order_against_the_real_market_order():
+    from hyperbot.shadow import evaluate
+
+    # Buy. Book 100.00 / 100.02, real market order filled at 100.03 (a little slippage).
+    filled = evaluate(1, 100.00, 100.02, 100.03, [100.01, 99.99, 100.0], taker=0.00045, maker=0.00015)
+    assert filled["filled"] and filled["shadow_px"] == 100.00
+    # actual: +2 bp above mid + 4.5 fee = 6.5 bp; shadow: -1 bp below mid + 1.5 fee = 0.5 bp
+    assert filled["saved_bp"] == pytest.approx(6.0, abs=0.01)
+    # Price runs away: no fill, market order after the wait at the later mid plus half the spread.
+    missed = evaluate(1, 100.00, 100.02, 100.03, [100.05, 100.10], taker=0.00045, maker=0.00015)
+    assert not missed["filled"] and missed["shadow_px"] == pytest.approx(100.11)
+    assert missed["saved_bp"] < 0  # waiting cost more than it saved
+    # Sell side mirrors it: rests at the ask, fills when the mid trades above it.
+    sell = evaluate(-1, 100.00, 100.02, 99.99, [100.03], taker=0.00045, maker=0.00015)
+    assert sell["filled"] and sell["shadow_px"] == 100.02 and sell["saved_bp"] > 0
+
+
+def test_shadow_maker_only_logs_and_counts(tmp_path):
+    import types
+
+    from hyperbot.shadow import ShadowMaker
+
+    s = Settings(state_dir=tmp_path, data_dir=tmp_path)
+    placed = []
+    broker = types.SimpleNamespace(mids=lambda: {"BTC": 99.98}, market=lambda *a, **k: placed.append(a))
+    risk = RiskManager(s)
+    sm = ShadowMaker(s, broker, risk, Journal(tmp_path), sleep=lambda x: None)
+    assert sm.applies("BTC", "autopilot") and not sm.applies("BTC", "watcher") and not sm.applies("DOGE", "autopilot")
+
+    class NoNetwork:
+        def __getattr__(self, name):
+            raise AssertionError("before() must not read anything: it runs right before a real order")
+
+    assert ShadowMaker(s, NoNetwork(), risk, Journal(tmp_path)).before("BTC", 1, 100.01)["mid"] == 100.01
+    sm.after({"coin": "BTC", "side": 1, "bid": 100.0, "ask": 100.02, "t": 0}, 100.03, 500.0, background=False)
+    assert not placed  # never trades
+    assert risk.state["shadow_n"] == 1 and risk.state["shadow_filled"] == 1 and risk.state["shadow_saved_usd"] > 0
+    assert Journal(tmp_path).tail(1, kind="shadow_maker")[0]["filled"] is True
+    assert "would have saved" in risk.limits()["shadow_maker"]
+
+
 def test_executor_opens_resizes_flips_and_closes(stack):
     s, data, broker, ex = stack
     r = ex.set_target("BTC", 5000, stop_loss_pct=2)
@@ -762,6 +803,44 @@ def test_recorder_exports_parquet_by_channel_coin_and_day(tmp_path):
     assert bbo.loc[0, "b_px"] == 100.0 and bbo.loc[0, "a_sz"] == 2.0
     l2 = pd.read_parquet(next((tmp_path / "pq" / "l2s" / "coin=ETH").rglob("data.parquet")))
     assert json.loads(l2.loc[0, "b"]) == [[10.0, 1.0, 1]]
+
+
+def test_recorder_service_prunes_old_days_and_guards_downloads(tmp_path):
+    import threading
+    import urllib.error
+    import urllib.request
+    from datetime import datetime, timezone
+    from http.server import ThreadingHTTPServer
+
+    from hyperbot.recorder_service import make_handler, prune
+
+    for day in ("20261001", "20261120", "20261121"):
+        (tmp_path / day).mkdir()
+        (tmp_path / day / "07.jsonl.gz").write_bytes(b"x" * 10)
+    assert prune(tmp_path, 30, now=datetime(2026, 11, 21, tzinfo=timezone.utc)) == ["20261001"]
+    assert not (tmp_path / "20261001").exists() and (tmp_path / "20261120").exists()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(tmp_path, "tok"))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def get(path, token=None):
+        req = urllib.request.Request(base + path, headers={"Authorization": f"Bearer {token}"} if token else {})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, b""
+
+    try:
+        assert get("/health")[0] == 200
+        assert get("/files")[0] == 401 and get("/files", "wrong")[0] == 401
+        code, body = get("/files", "tok")
+        assert code == 200 and {r["path"] for r in json.loads(body)} == {"20261120/07.jsonl.gz", "20261121/07.jsonl.gz"}
+        assert get("/files/20261121/07.jsonl.gz", "tok") == (200, b"x" * 10)
+        assert get("/files/../secret", "tok")[0] == 404 and get("/files/20261121/..%2F..%2Fx", "tok")[0] == 404
+    finally:
+        srv.shutdown()
 
 
 def test_recorder_subscribes_to_book_and_trades():
