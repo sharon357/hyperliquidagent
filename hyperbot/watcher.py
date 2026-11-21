@@ -12,8 +12,14 @@ manager would change something. The manager is woken only when that value is at 
 price, from the recent reviews' real cost). A daily budget caps what the watcher may spend, as a guard
 against a bad data feed raising alarms all day. Everything it sees and decides goes into the journal.
 
-The watcher never trades. It only decides whether to ask the manager, who sees the event and the
-numbers in its review.
+It acts by itself in one case only, the one a backtest supported (60 days of 1-minute data on 8 coins,
+fees included): a move of at least `watch_act_move_pct` against a position that is on the side of its
+24-hour trend. Cutting such a position and staying out for four hours saved about 0.3% after fees over
+the next hour and 0.6% over four, on every coin and in both halves of the period; smaller moves, and the
+same moves against positions that are not trend trades, were not worth acting on. The watcher then closes
+the position (never opens or adds), keeps that side shut for `watch_act_hours`, and wakes the manager to
+tell it what it did. The move has to show on both venues when both are streaming, so one bad print cannot
+trigger it, and there is a daily cap on such closes.
 """
 
 from __future__ import annotations
@@ -97,6 +103,8 @@ class MarketWatcher:
         self._positions: dict = {}
         self._positions_at = 0.0
         self.binance_ok: bool | None = None
+        self._trend: dict[str, tuple[float, int]] = {}
+        self.acted = {"day": "", "count": 0}
 
     # ------------------------------------------------------------------ feeds
     def _on_hl(self, msg: dict) -> list:
@@ -187,30 +195,56 @@ class MarketWatcher:
                 pass
         return self._positions
 
+    def trend_side(self, coin: str) -> int:
+        """+1 / -1 for the side of the coin's 24-hour trend (price against a 24-hour EMA of hourly closes), 0 if unknown."""
+        cached = self._trend.get(coin)
+        if cached and time.time() - cached[0] < 600:
+            return cached[1]
+        side = 0
+        try:
+            from .data import load_history
+
+            close = load_history(coin, "1h", 3, self.s.data_dir)["close"]
+            ema = float(close.ewm(span=24, min_periods=24).mean().iloc[-1])
+            with self.book.lock:
+                q = self.book.px.get(("hl", coin))
+                live = q[-1][1] if q else float(close.iloc[-1])
+            side = 1 if live > ema else -1 if live < ema else 0
+        except Exception:
+            side = 0
+        self._trend[coin] = (time.time(), side)
+        return side
+
     def events(self, now: float | None = None) -> list[dict]:
         """What is happening to the open positions right now, each with the money at stake."""
         now = now or time.time()
         w = self.s.watch_window_s
+        act_at = self.s.watch_act_move_pct / 100
         out = []
         for coin, pos in self.positions().items():
             side = 1 if pos.size > 0 else -1
             notional = abs(pos.notional)
-            worst = None
+            worst, seen = None, {}
             for venue in ("bn", "hl"):
                 m = self.book.move(venue, coin, w, now)
                 if m is None:
                     continue
                 against = -side * m
+                seen[venue] = against
                 usual = self.book.usual_move(venue, coin, w) or 0.0
                 if against * 100 >= self.s.watch_min_move_pct and against >= 4 * usual:
                     if worst is None or against > worst[1]:
                         worst = (venue, against, usual)
             if worst:
                 venue, against, usual = worst
+                trend = self.trend_side(coin) == side
+                # Every venue that is streaming has to show most of the move, so one bad print cannot close a position.
+                confirmed = all(a >= 0.6 * act_at for a in seen.values())
                 out.append({
                     "kind": "fast_move", "coin": coin, "venue": {"bn": "Binance", "hl": "Hyperliquid"}[venue],
                     "move_pct": round(against * 100, 3), "usual_pct": round(usual * 100, 3), "window_s": w,
                     "position_usd": round(pos.notional, 2), "at_stake_usd": round(notional * against * ACT_PROBABILITY, 2),
+                    "trend_position": trend, "confirmed_on": sorted(seen), "act": bool(trend and confirmed and against >= act_at),
                     "what": f"{coin} moved {against * 100:.2f}% against the {'long' if side > 0 else 'short'} in {w:.0f}s on "
                             f"{'Binance' if venue == 'bn' else 'Hyperliquid'} (usual {usual * 100:.2f}%)",
                 })
@@ -225,8 +259,36 @@ class MarketWatcher:
                 })
         return out
 
+    def act(self, ev: dict) -> bool:
+        """Close the position the event hit and keep that side shut for `watch_act_hours`. True if it was closed."""
+        from .auto import _write
+
+        coin = ev["coin"]
+        runner = self.pilot.runner
+        with self.pilot.lock:
+            pos = self.pilot.executor.account().positions.get(coin)
+            if pos is None or (pos.size > 0) != (ev["position_usd"] > 0):
+                return False  # already gone or flipped since the event was measured
+            side = 1 if pos.size > 0 else -1
+            res = self.pilot.executor.set_target(coin, 0.0, source="watcher", reason=f"watcher: {ev['what']}; tested rule: cut trend trades on a fast adverse move")
+            if res.get("status") != "executed":
+                self.pilot.executor.journal.write("watcher_action", coin=coin, done=False, result=str(res)[:300])
+                return False
+            state = runner.state
+            state.setdefault("blocked", {})[coin] = side
+            state.get("applied", {}).pop(coin, None)
+            state.get("trail", {}).pop(coin, None)  # whatever opens next starts with its own stop
+            state.setdefault("cooldown", {})[coin] = {"side": side, "until": time.time() + self.s.watch_act_hours * 3600}
+            if getattr(runner, "path", None):
+                _write(runner.path, state)
+        self._positions_at = 0.0  # re-read positions next time
+        self.pilot.executor.journal.write("watcher_action", coin=coin, done=True, closed_usd=round(pos.notional, 2), side=side,
+                                          shut_hours=self.s.watch_act_hours, why=ev["what"])
+        self.log(f"watcher: closed {coin} ({ev['what']}); {('long' if side > 0 else 'short')} side shut for {self.s.watch_act_hours:g}h")
+        return True
+
     def decide(self, now: float | None = None) -> dict | None:
-        """Pick the event worth waking the manager for, if any, and record the decision either way."""
+        """Act on the events the tested rule covers, wake the manager when it is worth it, and record everything."""
         now = now or time.time()
         evs = self.events(now)
         if not evs:
@@ -234,22 +296,47 @@ class MarketWatcher:
         day = utc_now().strftime("%Y-%m-%d")
         if self.spent["day"] != day:
             self.spent = {"day": day, "usd": 0.0}
+        if self.acted["day"] != day:
+            self.acted = {"day": day, "count": 0}
         cost = self.ledger.expected_cycle_cost()
         journal = self.pilot.executor.journal
-        best = None
+        best, done = None, []
+        act_at = self.s.watch_act_move_pct
         for ev in sorted(evs, key=lambda e: -e["at_stake_usd"]):
             key = (ev["coin"], ev["kind"])
             if now - self.last_event.get(key, 0) < 600:
                 continue  # already raised in the last ten minutes
             self.last_event[key] = now
-            worth = ev["at_stake_usd"] >= self.s.watch_value_ratio * cost
+            if ev.get("act") and self.s.watch_act and self.acted["count"] < self.s.watch_act_max_per_day:
+                closed = self.act(ev)
+                ev["acted"] = closed
+                if closed:
+                    self.acted["count"] += 1
+                    done.append(ev)
+            # Below the action size, a fast move against a position was not worth acting on in the backtest:
+            # log it for the manager's next review instead of paying for one now.
+            log_only = ev["kind"] == "fast_move" and ev["move_pct"] < act_at
+            worth = not log_only and ev["at_stake_usd"] >= self.s.watch_value_ratio * cost
             affordable = self.spent["usd"] + cost <= self.s.watch_budget_usd
             ev.update(review_cost_usd=round(cost, 4), worth_a_review=worth, within_budget=affordable)
             journal.write("watcher", event=ev["kind"], **{k: v for k, v in ev.items() if k != "kind"})
+            if ev.get("acted"):
+                continue
             if worth and affordable and best is None:
                 best = ev
             elif worth and not affordable:
                 self.log(f"watcher: {ev['what']}; worth a review but today's ${self.s.watch_budget_usd:.2f} budget is spent")
+        if done:
+            # Tell the manager what the code just did, whatever the budget says: it must know its book changed.
+            self.spent["usd"] += cost
+            self.pilot.runner.watcher_event = (
+                "the watcher CLOSED " + "; ".join(f"{e['coin']} ({e['what']})" for e in done)
+                + f". This is the tested rule for trend trades hit by a fast move; that side of each coin is shut for "
+                f"{self.s.watch_act_hours:g}h. Decide what the freed capital should do and whether the rest of the book is still right"
+            )
+            self.log(f"watcher: told the manager it closed {', '.join(e['coin'] for e in done)}")
+            self.wake.set()
+            return done[0]
         if best:
             self.spent["usd"] += best["review_cost_usd"]
             others = [e["what"] for e in evs if e is not best]

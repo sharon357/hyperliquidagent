@@ -100,6 +100,10 @@ class Settings:
     watch_budget_usd: float = 3.0  # most the watcher may spend on AI calls per UTC day (a guard against bugs)
     watch_min_move_pct: float = 0.3  # smallest fast move against a position that counts as an event
     watch_window_s: float = 30.0  # how fast "fast" is
+    watch_act: bool = True  # let the watcher close trend trades hit by a fast adverse move (the backtested rule)
+    watch_act_move_pct: float = 0.7  # size of that move
+    watch_act_hours: float = 4.0  # how long that side stays shut afterwards
+    watch_act_max_per_day: int = 6  # most such closes per UTC day
 
     # --- autopilot research
     research_days: float = 180.0
@@ -196,6 +200,10 @@ def load_settings(env_file: str | None = None) -> Settings:
         watch_budget_usd=max(_float("HL_WATCH_BUDGET_USD", d.watch_budget_usd), 0.0),
         watch_min_move_pct=max(_float("HL_WATCH_MIN_MOVE_PCT", d.watch_min_move_pct), 0.05),
         watch_window_s=min(max(_float("HL_WATCH_WINDOW_S", d.watch_window_s), 5.0), 300.0),
+        watch_act=os.getenv("HL_WATCH_ACT", "yes").strip().lower() not in ("0", "no", "false", "off"),
+        watch_act_move_pct=max(_float("HL_WATCH_ACT_MOVE_PCT", d.watch_act_move_pct), 0.2),
+        watch_act_hours=min(max(_float("HL_WATCH_ACT_HOURS", d.watch_act_hours), 0.0), 48.0),
+        watch_act_max_per_day=int(max(_float("HL_WATCH_ACT_MAX_PER_DAY", d.watch_act_max_per_day), 0)),
         research_days=_float("HL_RESEARCH_DAYS", d.research_days),
         # the day sleeve's candle sizes are researched too
         research_intervals=list(dict.fromkeys([i.strip() for i in os.getenv("HL_RESEARCH_INTERVALS", "1h,4h").split(",") if i.strip()] + _day)),

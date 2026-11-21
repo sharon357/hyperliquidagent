@@ -1,4 +1,5 @@
 import json
+import time
 
 import numpy as np
 import pandas as pd
@@ -766,7 +767,9 @@ def _watcher(tmp_path, positions, **settings):
     journal = Journal(tmp_path)
     executor = types.SimpleNamespace(journal=journal, account=lambda: AccountState(1000.0, 1000.0, 0.0, positions))
     pilot = types.SimpleNamespace(lock=threading.Lock(), executor=executor, runner=types.SimpleNamespace(state={}, watcher_event=None))
-    return MarketWatcher(s, pilot, log=lambda m: None, binance=False), journal
+    w = MarketWatcher(s, pilot, log=lambda m: None, binance=False)
+    w.trend_side = lambda coin: 0  # no trend read (and no network) unless a test says otherwise
+    return w, journal
 
 
 def _feed(w, venue, coin, prices, start=1_000_000):
@@ -823,6 +826,67 @@ def test_watcher_counts_binance_liquidations_against_the_position(tmp_path):
     _feed(w2, "hl", "BTC", [100.0] * 10)
     w2.book.liquidation("BTC", now * 1000, "A", 400_000)  # the same burst helps a short
     assert not w2.events(now)
+
+
+def test_watcher_only_logs_moves_below_the_action_size(tmp_path):
+    # 0.45% against a $5,000 long: dollars at stake look large, but the backtest said such moves are not worth acting on.
+    w, journal = _watcher(tmp_path, {"BTC": Position("BTC", 50.0, 100.0, 100.0)})
+    quiet = [100.0 + 0.001 * (i % 3) for i in range(600)]
+    now = _feed(w, "hl", "BTC", quiet + [100.0 - 0.015 * k for k in range(1, 31)])
+    assert w.decide(now) is None and not w.wake.is_set()
+    e = journal.tail(1, kind="watcher")[0]
+    assert e["event"] == "fast_move" and e["worth_a_review"] is False and e["act"] is False
+
+
+def test_watcher_closes_a_trend_trade_on_a_big_fast_move_and_tells_the_manager(stack, monkeypatch):
+    import threading
+    import types
+
+    from hyperbot import auto
+    from hyperbot.watcher import MarketWatcher
+
+    s, data, broker, ex = stack
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))  # the strategy still says long
+    assert ex.set_target("BTC", 2000.0, stop_loss_pct=5.0, source="test")["status"] == "executed"
+    runner = auto.PortfolioRunner(s, ex)
+    runner.state["applied"]["BTC"] = 1
+    pilot = types.SimpleNamespace(lock=threading.Lock(), executor=ex, runner=runner)
+    w = MarketWatcher(s, pilot, log=lambda m: None, binance=False)
+    w.trend_side = lambda coin: 1  # the long is with the 24h trend
+    w._positions_at = 0.0
+    quiet = [100.0 + 0.001 * (i % 3) for i in range(600)]
+    now = _feed(w, "hl", "BTC", quiet + [100.0 - 0.034 * k for k in range(1, 31)])  # -1% in 30 s
+
+    ev = w.decide(now)
+    assert ev and ev["acted"] is True
+    assert "BTC" not in broker.account().positions  # the code closed it
+    assert runner.cooling("BTC") == 1 and runner.state["cooldown"]["BTC"]["until"] > time.time() + 3.9 * 3600
+    assert "CLOSED BTC" in runner.watcher_event and w.wake.is_set()
+    assert ex.journal.tail(5, kind="watcher_action")[-1]["done"] is True
+    # The runner does not mistake our own close for a stop-out, and does not re-buy the long while it cools down.
+    out = runner.step({"allocations": [{"coin": "BTC", "interval": "1h", "strategy": "x", "params": {}, "weight": 0.5, "stop_loss_pct": 3.0}]})
+    assert "BTC" not in broker.account().positions and runner.review_requested is None
+
+
+def test_watcher_daily_cap_on_closes(stack, monkeypatch):
+    import threading
+    import types
+
+    from hyperbot import auto
+    from hyperbot.watcher import MarketWatcher
+
+    s, data, broker, ex = stack
+    s.watch_act_max_per_day = 0
+    ex.set_target("BTC", 2000.0, stop_loss_pct=5.0, source="test")
+    pilot = types.SimpleNamespace(lock=threading.Lock(), executor=ex, runner=auto.PortfolioRunner(s, ex))
+    w = MarketWatcher(s, pilot, log=lambda m: None, binance=False)
+    w.trend_side = lambda coin: 1
+    quiet = [100.0 + 0.001 * (i % 3) for i in range(600)]
+    now = _feed(w, "hl", "BTC", quiet + [100.0 - 0.034 * k for k in range(1, 31)])
+    w.decide(now)
+    assert "BTC" in broker.account().positions  # capped: no close, the manager is asked instead
+    assert "BTC moved" in (pilot.runner.watcher_event or "")
 
 
 def test_ai_cost_uses_off_peak_prices():
