@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import threading
 import time
 from pathlib import Path
 
@@ -246,7 +248,10 @@ def _cached_fetch(path: Path, fetch, start_ms: int, end_ms: int, step_ms: int, r
         df = df[~df.index.duplicated(keep="last")].sort_index()
     if not df.empty:
         path.parent.mkdir(parents=True, exist_ok=True)
-        df.to_csv(path, date_format="%Y-%m-%dT%H:%M:%S.%f%z")
+        # Atomic: the runner, research and the watcher read and write the same cache files.
+        tmp = Path(str(path) + f".{os.getpid()}.{threading.get_ident()}.tmp")
+        df.to_csv(tmp, date_format="%Y-%m-%dT%H:%M:%S.%f%z")
+        os.replace(tmp, path)
     return df
 
 

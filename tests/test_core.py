@@ -208,6 +208,32 @@ def stack(tmp_path):
     return s, data, broker, ex
 
 
+def test_a_failed_resize_never_leaves_the_position_without_its_stop(stack, monkeypatch):
+    s, data, broker, ex = stack
+    ex.set_target("BTC", 5000, stop_loss_pct=2)
+    stop = broker.get_protection("BTC")["stop_px"]
+
+    def boom(*a, **k):
+        raise RuntimeError("HTTP 429")  # the exchange call raises after the stop was cancelled
+
+    monkeypatch.setattr(broker, "market", boom)
+    r = ex.set_target("BTC", 8000, stop_loss_pct=2)
+    assert r["status"] == "error" and "429" in r["error"]
+    assert broker.get_protection("BTC")["stop_px"] == pytest.approx(stop)  # put back
+    assert ex.journal.tail(5, kind="protection_restored")
+
+
+def test_a_trim_without_a_stop_keeps_the_existing_stop_and_target(stack):
+    s, data, broker, ex = stack
+    ex.set_target("BTC", 5000, stop_loss_pct=4, take_profit_pct=6)
+    before = broker.get_protection("BTC")
+    r = ex.set_target("BTC", 2500, source="bank")  # a partial bank names no stop
+    assert r["status"] == "executed" and r["note_stop"] == "kept the existing stop and target"
+    after = broker.get_protection("BTC")
+    assert after["stop_px"] == pytest.approx(before["stop_px"]) and after["tp_px"] == pytest.approx(before["tp_px"])
+    assert ex.risk.state["trades_today"] == 1  # the trim does not count against the daily trade cap
+
+
 def test_no_trade_band_skips_small_resizes_and_counts_the_fees_saved(stack):
     s, data, broker, ex = stack
     s.taker_fee, s.slippage_bps = 0.00045, 1.0
@@ -509,6 +535,80 @@ def test_owner_can_ask_for_a_review_through_the_api(stack, monkeypatch):
     svc.call("review_now", {})
     pilot.tick()
     assert len(asked()) == 2
+
+
+def test_runner_reuses_signals_until_a_new_bar_closes_and_survives_a_bad_coin(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    fetches = []
+    fresh = make_df(n=300)
+    fresh.index = pd.date_range(end=pd.Timestamp.now(tz="UTC").floor("4h") - pd.Timedelta(hours=4), periods=300, freq="4h")
+
+    def history(coin, interval, days, d):
+        fetches.append(coin)
+        if coin == "ETH":
+            raise RuntimeError("HTTP 429")
+        return fresh
+
+    monkeypatch.setattr(auto, "load_history", history)
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    s.vol_target_pct = s.net_beta_cap = 0.0  # this test is about signal caching, not sizing
+    runner = auto.PortfolioRunner(s, ex)
+    pb = {"allocations": [{"coin": c, "interval": "4h", "strategy": "x", "params": {}, "weight": 0.5, "stop_loss_pct": 3.0} for c in ("BTC", "ETH")]}
+    t1 = runner.targets(pb)
+    assert t1["BTC"]["fraction"] == pytest.approx(0.5) and "ETH" not in t1  # ETH's failure does not stop BTC
+    assert ex.journal.tail(5, kind="error")
+    runner.targets(pb)
+    assert fetches.count("BTC") == 1  # the last bar is still the latest closed one: no new download
+
+
+def test_net_beta_cap_shrinks_the_dominant_side():
+    from hyperbot.overlay import cap_net_beta
+
+    w = {"BTC": -0.8, "ETH": -0.6, "SOL": -0.4, "XMR": 0.3}  # a crowded short book with one long hedge
+    beta = {"BTC": 1.0, "ETH": 1.2, "SOL": 1.5, "XMR": 0.5}
+    out, before, after = cap_net_beta(w, beta, 1.0)
+    assert before == pytest.approx(-0.8 - 0.72 - 0.6 + 0.15)
+    assert after == pytest.approx(-1.0)
+    assert out["XMR"] == 0.3  # the hedge is untouched
+    assert out["BTC"] / w["BTC"] == pytest.approx(out["SOL"] / w["SOL"])  # shorts shrunk together
+    same, b, a = cap_net_beta({"BTC": -0.5}, beta, 1.0)
+    assert same == {"BTC": -0.5} and b == a  # inside the cap: unchanged
+
+
+def test_vol_target_scales_the_book_within_limits():
+    from hyperbot.overlay import portfolio_vol, vol_scale
+
+    daily = 0.03  # 3% a day on one coin -> about 57% a year
+    cov = pd.DataFrame([[(daily ** 2) / 6]], index=["BTC"], columns=["BTC"])
+    assert portfolio_vol({"BTC": 1.0}, cov) == pytest.approx(daily * np.sqrt(365), rel=1e-6)
+    scale, vol = vol_scale({"BTC": 1.0}, cov, 0.40, 2.0, None)
+    assert scale == pytest.approx(0.40 / vol)  # shrink to 40%
+    assert vol_scale({"BTC": 0.1}, cov, 0.40, 2.0, None)[0] == 2.0  # a tiny book is grown at most 2x
+    assert vol_scale({"BTC": 1.0}, cov, 0.40, 2.0, scale * 1.1)[0] == pytest.approx(scale * 1.1)  # inside the 20% band: kept
+
+
+def test_runner_applies_the_overlay_to_a_crowded_short_book(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    rng = np.random.default_rng(5)
+    idx = pd.date_range(end=pd.Timestamp.now(tz="UTC").floor("4h") - pd.Timedelta(hours=4), periods=600, freq="4h")
+    common = rng.normal(0, 0.012, len(idx))
+    def frame(noise):
+        close = 100 * np.exp(np.cumsum(common + rng.normal(0, noise, len(idx))))
+        return pd.DataFrame({"open": close, "high": close * 1.001, "low": close * 0.999, "close": close, "volume": 1.0, "funding": 0.0}, index=idx)
+    frames = {"BTC": frame(0.002), "ETH": frame(0.004), "SOL": frame(0.006)}
+    monkeypatch.setattr(auto, "load_history", lambda coin, interval, days, d: frames[coin])
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(-1.0))
+    s.vol_target_pct, s.net_beta_cap = 0.0, 1.0
+    runner = auto.PortfolioRunner(s, ex)
+    pb = {"allocations": [{"coin": c, "interval": "4h", "strategy": "x", "params": {}, "weight": 0.8, "stop_loss_pct": 3.0} for c in frames]}
+    t = runner.targets(pb)
+    assert sum(abs(x["fraction"]) for x in t.values()) < 2.4 * 0.75  # three -0.8 shorts (~2.4x, beta ~1) cut to ~1x
+    assert runner.state["overlay"]["net_beta_capped"] is True and runner.state["overlay"]["net_beta_after"] == pytest.approx(-1.0, abs=1e-6)
+    assert any("risk overlay" in p for p in t["BTC"]["parts"])
 
 
 def test_runner_ignores_legs_on_a_timeframe_that_was_switched_off(stack, monkeypatch):
@@ -1015,6 +1115,7 @@ def test_watcher_daily_cap_on_closes(stack, monkeypatch):
 
     s, data, broker, ex = stack
     s.watch_act_max_per_day = 0
+    s.watch_min_stake_pct = 0.0  # about close limits, not the stake floor
     ex.set_target("BTC", 2000.0, stop_loss_pct=5.0, source="test")
     pilot = types.SimpleNamespace(lock=threading.Lock(), executor=ex, runner=auto.PortfolioRunner(s, ex))
     w = MarketWatcher(s, pilot, log=lambda m: None, binance=False)
@@ -1037,6 +1138,7 @@ def test_watcher_per_coin_cap_on_closes(stack):
     pilot = types.SimpleNamespace(lock=threading.Lock(), executor=ex, runner=auto.PortfolioRunner(s, ex))
     w = MarketWatcher(s, pilot, log=lambda m: None, binance=False)
     assert s.watch_act_max_per_coin == 2 and s.watch_act_max_per_day == 12
+    s.watch_min_stake_pct = 0.0  # about close limits, not the stake floor
     w.acted = {"day": auto.utc_now().strftime("%Y-%m-%d"), "count": 2, "by_coin": {"BTC": 2}}  # BTC already closed twice today
     w.trend_side = lambda coin: 1
     ex.set_target("BTC", 2000.0, stop_loss_pct=5.0, source="test")
@@ -1065,6 +1167,40 @@ def test_bank_status_matches_when_the_bank_fires(stack, monkeypatch):
     assert auto.bank_status(s, {}, 10_000.0, 9_500.0).startswith("not known")
     s.profit_target_pct = 0.0
     assert auto.bank_status(s, {"bank_ref": 0.0}, 10_000.0, 0.0) == "no profit target set"
+
+
+def test_kill_switch_turns_off_a_strategy_that_keeps_losing_live(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    s.kill_min_trades = 3
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    ex.journal.write("playbook", source="llm", allocations=[{"coin": "BTC", "interval": "15m", "strategy": "rsi_reversion"}, {"coin": "ETH", "interval": "4h", "strategy": "ema_cross"}])
+    t0 = int(time.time() * 1000) + 1_000  # trades after the playbook that tags them
+    f = lambda coin, side, sz, pnl, dt: {"coin": coin, "side": side, "sz": str(sz), "closedPnl": str(pnl), "fee": "0.01", "time": t0 + dt + 120_000}
+    fills = []
+    for k in range(4):  # four losing round trips on the 15m rule, one winner on the 4h rule
+        fills += [f("BTC", "B", 1, 0, k * 60_000), f("BTC", "A", 1, -1.0, k * 60_000 + 30_000)]
+    fills += [f("ETH", "B", 1, 0, 0), f("ETH", "A", 1, 5.0, 30_000)]
+    monkeypatch.setattr(broker, "fills", lambda since: fills, raising=False)
+    pilot._kill_switch()
+    assert "rsi_reversion@15m" in pilot.runner.killed() and "ema_cross@4h" not in pilot.runner.killed()
+    assert ex.journal.tail(5, kind="kill_switch")[0]["leg"] == "rsi_reversion@15m"
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    s.research_intervals = ["15m", "1h", "4h"]
+    t = pilot.runner.targets({"allocations": [{"coin": "BTC", "interval": "15m", "strategy": "rsi_reversion", "params": {}, "weight": 0.5, "stop_loss_pct": 3}]})
+    assert "BTC" not in t  # the switched-off strategy trades nothing
+
+
+def test_watcher_needs_a_meaningful_stake_to_wake_the_manager(tmp_path):
+    w, journal = _watcher(tmp_path, {"BTC": Position("BTC", 50.0, 100.0, 100.0)})
+    w._equity = 100_000.0  # a $5,000 position in a $100k account: 0.5% of equity is $500
+    w.positions = lambda: {"BTC": Position("BTC", 50.0, 100.0, 100.0)}  # keep this equity: no account re-read
+    now = _feed(w, "hl", "BTC", [100.0] * 10)
+    w.book.liquidation("BTC", now * 1000, "A", 400_000)  # about $12.50 at stake
+    assert w.decide(now) is None and not w.wake.is_set()
+    assert journal.tail(1, kind="watcher")[0]["worth_a_review"] is False
 
 
 def test_ai_cost_uses_off_peak_prices():

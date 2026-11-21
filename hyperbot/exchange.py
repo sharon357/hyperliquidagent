@@ -505,6 +505,7 @@ class HyperliquidBroker(Broker):
         self._leverage_set = {x for x in self._leverage_set if x[0] != coin} | {(coin, lev)}
 
     def market(self, coin: str, delta_units: float, reduce_only: bool = False) -> Fill:
+        self._orders_changed()
         sz = self._round_size(coin, delta_units)
         if sz <= 0:
             return Fill(False, coin, error="size rounds to zero")
@@ -518,6 +519,7 @@ class HyperliquidBroker(Broker):
         return fill
 
     def close(self, coin: str) -> Fill:
+        self._orders_changed()
         pos = self.account().positions.get(coin)
         if not pos:
             return Fill(False, coin, error="no position")
@@ -525,6 +527,7 @@ class HyperliquidBroker(Broker):
         return self._parse(coin, res, -1.0 if pos.size > 0 else 1.0)
 
     def set_protection(self, coin: str, stop_px: float | None, tp_px: float | None) -> list[str]:
+        self._orders_changed()
         pos = self.account().positions.get(coin)
         if not pos:
             return ["no position to protect"]
@@ -552,9 +555,24 @@ class HyperliquidBroker(Broker):
                         errors.append(f"{kind}: {st['error']}")
         return errors
 
+    def _open_orders(self) -> list[dict]:
+        """All open orders (every coin, one request), cached for a few seconds and dropped after any order change.
+
+        `frontendOpenOrders` costs 20 request weight; reading it per coin, twice per tick, was a large part of
+        the bot's request budget."""
+        cached = getattr(self, "_oo_cache", None)
+        if cached and time.time() - cached[0] < 10:
+            return cached[1]
+        orders = self.info.frontend_open_orders(self.address)
+        self._oo_cache = (time.time(), orders)
+        return orders
+
+    def _orders_changed(self) -> None:
+        self._oo_cache = None
+
     def get_protection(self, coin: str) -> dict:
         out: dict = {}
-        for o in self.info.frontend_open_orders(self.address):
+        for o in self._open_orders():
             if o.get("coin") != coin or not o.get("isTrigger"):
                 continue
             key = "stop_px" if "Stop" in str(o.get("orderType", "")) else "tp_px"
@@ -563,10 +581,13 @@ class HyperliquidBroker(Broker):
 
     def cancel_all(self, coin: str) -> int:
         n = 0
-        for o in self.info.frontend_open_orders(self.address):
-            if o.get("coin") == coin:
-                self.exchange.cancel(coin, o["oid"])
-                n += 1
+        try:
+            for o in self.info.frontend_open_orders(self.address):  # fresh, never cached: we act on it
+                if o.get("coin") == coin:
+                    self.exchange.cancel(coin, o["oid"])
+                    n += 1
+        finally:
+            self._orders_changed()
         return n
 
 

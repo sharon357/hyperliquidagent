@@ -189,7 +189,9 @@ class MarketWatcher:
         if time.time() - self._positions_at > 15:
             try:
                 with self.pilot.lock:
-                    self._positions = dict(self.pilot.executor.account().positions)
+                    acct = self.pilot.executor.account()
+                self._positions = dict(acct.positions)
+                self._equity = float(acct.equity)
                 self._positions_at = time.time()
             except Exception:
                 pass
@@ -318,7 +320,10 @@ class MarketWatcher:
             # Below the action size, a fast move against a position was not worth acting on in the backtest:
             # log it for the manager's next review instead of paying for one now.
             log_only = ev["kind"] == "fast_move" and ev["move_pct"] < act_at
-            worth = not log_only and ev["at_stake_usd"] >= self.s.watch_value_ratio * cost
+            # Worth a review only if the money at stake is several times its cost AND a meaningful share of the
+            # account (routine BTC liquidation bursts on a small position are not worth waking the manager for).
+            floor = self.s.watch_min_stake_pct / 100 * float(getattr(self, "_equity", 0.0) or 0.0)
+            worth = not log_only and ev["at_stake_usd"] >= max(self.s.watch_value_ratio * cost, floor)
             affordable = self.spent["usd"] + cost <= self.s.watch_budget_usd
             ev.update(review_cost_usd=round(cost, 4), worth_a_review=worth, within_budget=affordable)
             journal.write("watcher", event=ev["kind"], **{k: v for k, v in ev.items() if k != "kind"})

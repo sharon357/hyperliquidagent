@@ -8,6 +8,8 @@ way past them.
 from __future__ import annotations
 
 import json
+import os
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -15,6 +17,9 @@ from pathlib import Path
 
 from .config import Settings
 from .exchange import AccountState, Broker
+
+
+_STATE_LOCK = threading.Lock()
 
 
 def utc_now() -> datetime:
@@ -90,7 +95,10 @@ class AICostLedger:
 
     def load(self) -> dict:
         if self.path.is_file():
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            try:
+                return json.loads(self.path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self.path.replace(self.path.with_name(self.path.name + ".corrupt"))
         return {"calls": 0, "cycles": 0, "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0}
 
     def peak(self, when: datetime | None = None) -> bool:
@@ -135,8 +143,11 @@ class AICostLedger:
         d["cached_tokens"] += cached
         d["completion_tokens"] += completion
         d["cost_usd"] = round(d["cost_usd"] + cost, 6)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(d, indent=2), encoding="utf-8")
+        with _STATE_LOCK:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(json.dumps(d, indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)
         return cost
 
     def total(self) -> float:
@@ -186,12 +197,22 @@ class RiskManager:
 
     def _load(self) -> dict:
         if self.path.is_file():
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            try:
+                return json.loads(self.path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                # A file cut short by an old non-atomic write: keep a copy and start the counters fresh
+                # rather than refusing to start (which left the bot down on every restart attempt).
+                self.path.replace(self.path.with_name(self.path.name + ".corrupt"))
         return {"day": "", "day_start_equity": 0.0, "high_water_mark": 0.0, "trades_today": 0, "halted": False, "halt_reason": "", "baseline_equity": 0.0}
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.state, indent=2), encoding="utf-8")
+        # Several threads save the risk state (the trading loop, the shadow test): one at a time, and
+        # atomically, so a restart in the middle of a write cannot leave half a file behind.
+        with _STATE_LOCK:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(json.dumps(self.state, indent=2, default=str), encoding="utf-8")
+            os.replace(tmp, self.path)
 
     def update(self, equity: float, net_deposits: float | None = None) -> None:
         """Roll the daily counters and trip the kill switch on a drawdown breach.
@@ -454,7 +475,15 @@ class Executor:
         cur = acct.positions[coin].notional if coin in acct.positions else 0.0
         result: dict = {"coin": coin, "requested_target_usd": round(target_usd, 2), "current_usd": round(cur, 2)}
 
-        if target_usd != 0:
+        # A trade that only shrinks the position without naming a stop (a partial bank, a trim) keeps the
+        # levels already on the exchange instead of falling back to the default stop and dropping the target.
+        keep_levels = None
+        same_side_smaller = cur != 0 and target_usd != 0 and (cur > 0) == (target_usd > 0) and abs(target_usd) < abs(cur)
+        if same_side_smaller and (not stop_loss_pct or stop_loss_pct <= 0):
+            prot = self.broker.get_protection(coin)
+            if prot.get("stop_px"):
+                keep_levels = prot
+        if target_usd != 0 and keep_levels is None:
             if not stop_loss_pct or stop_loss_pct <= 0:
                 if s.require_stop:
                     stop_loss_pct = s.default_stop_loss_pct
@@ -505,34 +534,47 @@ class Executor:
 
         fills = []
         if trade_needed:
-            self.broker.cancel_all(coin)
-            if target == 0 or flip:
-                f = self.broker.close(coin)
-                fills.append(f)
-                if not f.ok:
-                    result.update(status="error", error=f"close failed: {f.error}")
-                    self.journal.write("error", source=source, reason=reason, **result)
-                    return result
-                if flip:
+            # Cancelling the coin's orders removes its stop. Remember it, and if the trade fails for any
+            # reason (rejected, or the exchange call raises) put it back before returning, so a failing
+            # resize can never leave a position unprotected.
+            before = (keep_levels or self.broker.get_protection(coin)) if cur != 0 else {}
+            try:
+                self.broker.cancel_all(coin)
+                if target == 0 or flip:
+                    f = self.broker.close(coin)
+                    fills.append(f)
+                    if not f.ok:
+                        self._restore_protection(coin, before)
+                        result.update(status="error", error=f"close failed: {f.error}")
+                        self.journal.write("error", source=source, reason=reason, **result)
+                        return result
+                    if flip:
+                        self.broker.set_leverage(coin, int(s.max_leverage))
+                        shadow = self.shadow.before(coin, 1 if target > 0 else -1, mid) if self.shadow.applies(coin, source) else None
+                        fills.append(self.broker.market(coin, target / mid))
+                        if shadow and fills[-1].ok:
+                            self.shadow.after(shadow, fills[-1].price, target)
+                elif abs(target) < abs(cur):
+                    fills.append(self.broker.market(coin, delta / mid, reduce_only=True))
+                else:
                     self.broker.set_leverage(coin, int(s.max_leverage))
-                    shadow = self.shadow.before(coin, 1 if target > 0 else -1, mid) if self.shadow.applies(coin, source) else None
-                    fills.append(self.broker.market(coin, target / mid))
+                    shadow = self.shadow.before(coin, 1 if delta > 0 else -1, mid) if self.shadow.applies(coin, source) else None
+                    fills.append(self.broker.market(coin, delta / mid))
                     if shadow and fills[-1].ok:
-                        self.shadow.after(shadow, fills[-1].price, target)
-            elif abs(target) < abs(cur):
-                fills.append(self.broker.market(coin, delta / mid, reduce_only=True))
-            else:
-                self.broker.set_leverage(coin, int(s.max_leverage))
-                shadow = self.shadow.before(coin, 1 if delta > 0 else -1, mid) if self.shadow.applies(coin, source) else None
-                fills.append(self.broker.market(coin, delta / mid))
-                if shadow and fills[-1].ok:
-                    self.shadow.after(shadow, fills[-1].price, delta)
+                        self.shadow.after(shadow, fills[-1].price, delta)
+            except Exception as e:
+                self._restore_protection(coin, before)
+                result.update(status="error", error=f"{type(e).__name__}: {str(e)[:200]}")
+                self.journal.write("error", source=source, reason=reason, **result)
+                return result
             failed = [f for f in fills if not f.ok]
             if failed and len(failed) == len(fills):
+                self._restore_protection(coin, before)
                 result.update(status="error", error=failed[0].error)
                 self.journal.write("error", source=source, reason=reason, **result)
                 return result
-            self.risk.record_trade()
+            if not same_side_smaller and target != 0:
+                self.risk.record_trade()  # the daily trade cap counts trades that add risk, not trims and closes
             result["fills"] = [
                 {"size": f.size, "price": f.price, "usd": round(f.size * f.price, 2), "ok": f.ok, "error": f.error}
                 for f in fills
@@ -543,7 +585,13 @@ class Executor:
         # (Re)place protection on whatever position is now open.
         if target != 0:
             pos = self.broker.account().positions.get(coin)
-            if pos:
+            if pos and keep_levels is not None:
+                errors = self.broker.set_protection(coin, keep_levels.get("stop_px"), keep_levels.get("tp_px"))
+                result["stop_px"], result["take_profit_px"] = keep_levels.get("stop_px"), keep_levels.get("tp_px")
+                result["note_stop"] = "kept the existing stop and target"
+                if errors:
+                    result["protection_errors"] = errors
+            elif pos:
                 long = pos.size > 0
                 stop_px = None
                 if stop_loss_pct:
@@ -559,6 +607,17 @@ class Executor:
         result["status"] = "executed" if trade_needed else "protection_updated"
         self.journal.write("trade" if trade_needed else "protection", source=source, reason=reason, **result)
         return result
+
+    def _restore_protection(self, coin: str, before: dict) -> None:
+        """Put back the stop / target that were on the coin before a trade attempt, if a position is still open."""
+        if not before or not (before.get("stop_px") or before.get("tp_px")):
+            return
+        try:
+            if self.broker.account().positions.get(coin):
+                errors = self.broker.set_protection(coin, before.get("stop_px"), before.get("tp_px"))
+                self.journal.write("protection_restored", coin=coin, stop_px=before.get("stop_px"), tp_px=before.get("tp_px"), errors=errors or None)
+        except Exception as e:
+            self.journal.write("error", coin=coin, error=f"could not restore protection: {type(e).__name__}: {str(e)[:200]}")
 
     def flatten_all(self, source: str = "manual", reason: str = "") -> list[dict]:
         out = []

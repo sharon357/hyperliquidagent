@@ -441,6 +441,42 @@ class PortfolioRunner:
             return
         self.state.setdefault("cooldown", {})[coin] = {"side": int(side), "until": time.time() + self.s.stop_cooldown_hours * 3600}
 
+    def _signal(self, a: dict) -> float | None:
+        """The allocation's current signal on its last closed bar.
+
+        Strategies only change at a bar close, so the history is downloaded again only once the next bar
+        can have closed (a 4h leg is fetched about six times a day instead of every tick, which keeps the
+        bot well inside Hyperliquid's request budget). If a fetch or the strategy fails, the last known
+        signal is reused and the error logged, so one bad coin cannot stop the management of every other.
+        """
+        key = f"{a['coin']}|{a['interval']}|{a['strategy']}|{json.dumps(a.get('params') or {}, sort_keys=True)}"
+        cache = self.__dict__.setdefault("_sig_cache", {})
+        hit = cache.get(key)
+        step_s = interval_ms(a["interval"]) / 1000
+        if hit and time.time() < hit["next_close"] + 20:  # 20 s grace for the exchange to publish the closed bar
+            return hit["sig"]
+        try:
+            days = max(800 * interval_ms(a["interval"]) / 86_400_000, self.s.research_days)
+            df = load_history(a["coin"], a["interval"], days, self.s.data_dir)
+            sig = float(get_strategy(a["strategy"], **a["params"]).signal(df).iloc[-1])
+            last_open = df.index[-1].timestamp() if len(df) else time.time()
+            cache[key] = {"sig": sig, "next_close": last_open + 2 * step_s}
+            return sig
+        except Exception as e:
+            if self.executor is not None:
+                self.executor.journal.write("error", coin=a["coin"], error=f"signal for {a['strategy']}@{a['interval']} failed: {type(e).__name__}: {str(e)[:200]}")
+            if hit:
+                hit["next_close"] = time.time() + 60  # retry in a minute, keep trading on the last signal meanwhile
+                return hit["sig"]
+            return None
+
+    def killed(self) -> dict:
+        """Strategies (``name@interval``) the kill switch has switched off, with until when and why."""
+        k = self.state.get("killed", {})
+        for leg in [leg for leg, v in k.items() if v["until"] <= time.time()]:
+            k.pop(leg)
+        return k
+
     def cooling(self, coin: str) -> int:
         """The side (+1/-1) of `coin` still in its post-stop cooldown, or 0."""
         c = self.state.get("cooldown", {})
@@ -452,15 +488,18 @@ class PortfolioRunner:
         """Net target exposure per coin (as a fraction of equity) and the stop to use."""
         out: dict[str, dict] = {}
         day_off = bool(self.s.day_intervals) and bool(self._day_state()["done"])
+        killed = self.killed()
         for a in playbook.get("allocations", []):
             if a.get("interval") not in self.s.research_intervals:
                 continue  # a timeframe that has been switched off (e.g. the 15m day sleeve) since the playbook was written
+            if f"{a['strategy']}@{a['interval']}" in killed:
+                continue  # switched off by the kill switch: its live trades kept losing
             # The same history research scored the strategy on. 800 bars was too short for rules with
             # multi-day lookbacks on fast candles (a 20-day breakout on 15m needs 1,920 bars), which then
             # never fired live, and path-dependent rules drifted away from their backtested signal.
-            days = max(800 * interval_ms(a["interval"]) / 86_400_000, self.s.research_days)
-            df = load_history(a["coin"], a["interval"], days, self.s.data_dir)
-            sig = float(get_strategy(a["strategy"], **a["params"]).signal(df).iloc[-1])
+            sig = self._signal(a)
+            if sig is None:
+                continue  # no signal has ever been computed for this leg (its data cannot be read): skip it, not the book
             t = out.setdefault(a["coin"], {"fraction": 0.0, "stop_loss_pct": a["stop_loss_pct"], "take_profit_pct": 0.0, "parts": []})
             tp = a.get("take_profit_pct") or 0.0
             if tp and (not t["take_profit_pct"] or tp < t["take_profit_pct"]):
@@ -487,6 +526,60 @@ class PortfolioRunner:
                 elif new >= 0 and old < 0 or (new > 0 and old == 0):
                     t[key] = new
             t["parts"].append(f"{a['strategy']}@{a['interval']}={sig:+.2f}" + (" (day sleeve off until tomorrow)" if in_day_sleeve and day_off else ""))
+        return self._overlay(out)
+
+    def _risk_inputs(self, coins: list[str]):
+        """Covariance and BTC betas of the coins' 4h returns, refreshed once a UTC day or when the coin set changes."""
+        from . import overlay
+
+        day = utc_now().strftime("%Y-%m-%d")
+        want = sorted(set(coins) | {"BTC"})
+        c = self.__dict__.get("_risk_cache")
+        if c and c["day"] == day and set(want) <= set(c["coins"]):
+            return c["cov"], c["beta"]
+        closes = {}
+        for coin in want:
+            try:
+                closes[coin] = load_history(coin, "4h", 90, self.s.data_dir)["close"]
+            except Exception as e:
+                if self.executor is not None:
+                    self.executor.journal.write("error", coin=coin, error=f"risk overlay data: {type(e).__name__}: {str(e)[:150]}")
+        rets = overlay.returns_frame(closes) if closes else pd.DataFrame()
+        if len(rets) < 60:
+            return None, None
+        cov, beta = overlay.ewma_cov(rets), overlay.betas(rets)
+        self._risk_cache = {"day": day, "coins": list(rets.columns), "cov": cov, "beta": beta}
+        return cov, beta
+
+    def _overlay(self, out: dict) -> dict:
+        """Apply the portfolio volatility target and the beta-adjusted net cap (see hyperbot/overlay.py)."""
+        from . import overlay
+
+        s = self.s
+        weights = {c: t["fraction"] for c, t in out.items() if abs(t["fraction"]) > 1e-9}
+        if not weights or (s.vol_target_pct <= 0 and s.net_beta_cap <= 0):
+            return out
+        try:
+            cov, beta = self._risk_inputs(list(weights))
+        except Exception:
+            cov = beta = None
+        if cov is None:
+            return out  # not enough history to measure risk: leave the playbook's sizes as they are
+        info: dict = {}
+        if s.vol_target_pct > 0:
+            scale, vol = overlay.vol_scale(weights, cov, s.vol_target_pct / 100, s.vol_scale_max, self.state.get("vol_scale"))
+            self.state["vol_scale"] = scale
+            weights = {c: w * scale for c, w in weights.items()}
+            info.update(forecast_vol_pct=round(vol * 100, 1), vol_scale=round(scale, 3))
+        if s.net_beta_cap > 0:
+            weights, before, after = overlay.cap_net_beta(weights, beta, s.net_beta_cap)
+            info.update(net_beta_before=round(before, 3), net_beta_after=round(after, 3), net_beta_capped=abs(before) > s.net_beta_cap)
+        self.state["overlay"] = {**info, "time": utc_now().isoformat(timespec="seconds")}
+        for c, t in out.items():
+            if c in weights:
+                if abs(weights[c] - t["fraction"]) > 1e-9:
+                    t["parts"].append(f"risk overlay x{weights[c] / t['fraction']:.2f}")
+                t["fraction"] = weights[c]
         return out
 
     def _trail(self, coin: str, t: dict, pos) -> str | None:
@@ -660,7 +753,8 @@ The whole exchange is your universe, not just the majors. `scan_market` lists ev
 - They are more volatile, so the same dollar position carries more risk. Size by volatility (ATR, `oos_volatility_pct`) and give stops room; a stop inside the noise just pays the spread repeatedly.
 - Their history is short and their backtests are the least reliable in the scorecard. A strong recent trend plus heavy volume and rising open interest is better evidence than a fitted Sharpe ratio on three months of data.
 - Funding tells you who is crowded. Very positive funding on a coin that has already run is the classic late-long setup; very negative funding after a flush often precedes a squeeze. Carry can pay you to hold the unpopular side.
-- Thin books and listing or delisting news can gap price through a stop. Coins outside the core list have a tighter hard position cap for this reason.
+- Thin books and listing or delisting news can gap price through a stop, so size smaller coins for a stop that may fill worse than its level; the hard position cap is the same for every coin, so this is your judgement.
+- Do not close a leg you opened less than about four hours ago (one 4h bar) unless its stop is hit, its thesis is clearly broken, or the risk controls shrink it. Opening and closing 4h trend legs within an hour or two pays two sets of fees for nothing: it cost money several times on 2026-11-21.
 - A sudden surge of attention (trending lists, a wall of headlines) is information about the crowd, and the crowd is usually late. Ask who is left to buy.
 
 You can read the internet. `search_news` searches recent news for any query (a coin, a project, a macro event, a rumour) and `get_trending` shows what retail is chasing. Use them to find out why something is moving and whether the reason is durable: an exchange listing, a protocol exploit, a token unlock, a regulatory ruling and a macro release are very different drivers. Check a catalyst before you trade a mover you do not understand.
@@ -677,6 +771,8 @@ How the pieces work:
 - Stops ratchet. Each allocation has a `trail_pct` (the stop follows the best price at that distance) and a `breakeven_at_pct` (once the trade has been that far in profit, the stop is at least the entry price). The stop only ever moves in the position's favour, and its level is remembered per position: rewriting the playbook, resizing, or setting a wider stop does not move it back. `get_playbook` shows each position's current trailing level under `trailing_stops`. Leaving them at 0 uses the account default shown as `default_trailing` in the risk limits; the owner wants gains protected, so the default is a wide trail. If the risk limits show an `owner_trailing_cap` other than "none", the owner has chosen to lock gains in sooner and that cap is applied to every position whatever you set: you may go tighter, never wider or off. Plan for it: expect trend trades to be stopped near break-even on ordinary pullbacks, and use the review you get after each stop-out to decide whether to re-enter. The stop on an open position only ever tightens: a new playbook with a wider stop or trail does not move it back, by design. Never close and reopen a position just to get a looser stop; the round trip pays fees and spread twice and usually costs more than the stop was risking. A position you close with close_position is finished, and the next one on that coin starts with a fresh stop and trail, so close only when you would close anyway. Distance matters. In a 150-day backtest of every strategy on eight coins, a trail at the stop distance with a break-even step cut the average return of the 4h trend strategies from about +15% to about +1%, because normal pullbacks shook positions out of trends they would otherwise have ridden; break-even alone cost more than half; a trail twice as wide roughly matched a plain stop. Drawdowns were smaller with trailing, and mean-reversion strategies did slightly better with it. So: keep trend allocations on a wide trail (about twice the stop distance, which is the default) so a big winner cannot come all the way back, and let the strategy's own signal take them out before that; use a tight trail and early break-even for trades with a defined, limited move (a catalyst pop, a squeeze, a mean-reversion bounce), or when protecting a gain matters more to you than catching the rest of the move.
 - After a stop-out (exchange stop, trailing stop or time limit) the same side of that coin is shut for a cooldown, shown with hours left under `cooldown_after_stop` in `get_playbook`. Writing a new playbook does not lift it, and the engine will hold that side flat until it expires; the opposite side is open if the evidence points there. Use the time to look elsewhere instead of re-entering the chop that just stopped you.
 - Call `get_track_record` at every review before writing a playbook. It is the only place you see what your decisions actually earned, after fees, per strategy and timeframe. The research scorecard is a backtest; this is the live result. When a rule or a sleeve keeps losing live over several trades (for example losses several times the size of its wins), cut its weight or drop it even if its backtest looks good, and say so in the rationale. Weigh live results by how many trades they rest on: two trades prove nothing, ten start to.
+- A kill switch in code switches off any strategy@timeframe whose live trades over the last two weeks are a net loss across 15 or more trades, for a week. `get_playbook` lists them under `strategies_switched_off`; the engine ignores them in any playbook, so do not allocate to them, and use the time to back what is working instead.
+- Two portfolio controls in code then resize the whole book, whatever the playbook says (`get_playbook` shows them under `risk_overlay`): a volatility target scales every position so the book's forecast annual volatility is about the owner's target (never more than double or less than half your sizes), and a net cap keeps net exposure in BTC terms (each coin's size x its beta to BTC) within 1x equity by shrinking the side that dominates. A five-year backtest of this book showed that running it at 2x mostly one way lost 98% at the worst point, while these controls kept the edge with no losing year. So your weights set the mix and the relative conviction; the controls set the total. Several correlated shorts will be shrunk together; a long leg that genuinely hedges lets the shorts stay bigger.
 - An order-book watcher streams Hyperliquid and Binance prices and Binance liquidations every second. When a position is hit by a fast move or a liquidation burst and the money at stake is worth several times the cost of a review, it calls you with the numbers. Binance usually moves first, so a sharp Binance move against a position is an early warning, not noise. Smaller events it only logs: `get_recent_decisions` shows them as `watcher` entries.
 - How far a move has already run, from 4,949 past trend entries (ema_cross, vol_breakout, adaptive_regime on 4h, 20 coins, two years, net of fees and funding, own exits): entries taken after the coin had already moved 5-8% in the trade's direction over the day averaged +2.5% and those after 8%+ averaged +3.3% (73% of all the profit, in both halves of the period) but won only about a third of the time, while entries against the last day's move averaged -0.2%. After a 7-day move of more than 20% in the trade's direction, entries averaged only +0.6% with a typical trade at -5.5%. So a big day is not a reason to skip a trend entry; it is a reason to size for a low win rate and give the stop room to survive a bounce. A large 7-day run is the real sign of exhaustion: be more selective there, or wait for a pullback or retest. Check each candidate's 1-day and 7-day move before sizing it.
 - Smaller coins: over the same two years, trend trades on 15 alts averaged +1.2% (11 of 15 coins positive, steady in both halves; ZEC alone lifts the average a lot, and HYPE, OP and LTC lost) against +1.0% on the majors. But alt trends paid +1.8% a trade when BTC was trending (3%+ over the week) and only +0.6% when BTC was quiet: most of an alt's trend is the market's move, amplified. So when the majors' trend fades, do look across the whole exchange with `scan_market`, `research_coin`, `get_trending` and `search_news`, but go into an alt only when it has its own reason to move (a catalyst, an order book leaning its way, crowded funding on the other side, a clean trend on its own chart), not just because the majors went quiet. Price in the extra cost: wider spreads (often 5-10 bp against under 1 bp on BTC), thinner books and lower leverage caps.
@@ -1084,6 +1180,10 @@ class PortfolioAgent(TradingAgent):
             "playbook": pb,
             "live_targets": live,
             "blocked_after_stop": self.runner.state["blocked"],
+            "risk_overlay": self.runner.state.get("overlay") or "not applied yet",
+            "strategies_switched_off": {
+                leg: {"why": v["why"], "days_left": round((v["until"] - time.time()) / 86400, 1)} for leg, v in self.runner.killed().items()
+            },
             "cooldown_after_stop": {
                 c: {"side": "long" if self.runner.cooling(c) > 0 else "short", "hours_left": round((v["until"] - time.time()) / 3600, 1)}
                 for c, v in list(self.runner.state.get("cooldown", {}).items())
@@ -1297,7 +1397,36 @@ class AutoPilot:
         if load_playbook(self.s) is None:
             self._rules(card, "the LLM did not set a playbook")
 
+    KILL_EVERY = 30 * 60
+
+    def _kill_switch(self) -> None:
+        """Switch off any strategy whose live record over `kill_lookback_days` is a net loss over at least
+        `kill_min_trades` closed trades. Judged on the total, not the win rate: trend rules lose most trades
+        and still make money. A switched-off strategy trades nothing for `kill_days`, whatever the playbook says."""
+        if not self.s.kill_switch or self.executor.dry_run or time.time() - getattr(self, "_kill_checked", 0) < self.KILL_EVERY:
+            return
+        self._kill_checked = time.time()
+        try:
+            fills = self.executor.broker.fills(int((time.time() - self.s.kill_lookback_days * 86400) * 1000))
+        except Exception as e:
+            self.log(f"kill switch: could not read fills ({type(e).__name__}: {e})")
+            return
+        if not fills:
+            return
+        record = track_record(fills, self.executor.journal.tail(500, kind="playbook"))
+        killed = self.runner.state.setdefault("killed", {})
+        for leg, r in record["by_strategy"].items():
+            if "@" not in leg or leg in killed:
+                continue
+            if r["trades"] >= self.s.kill_min_trades and r["pnl_usd"] < 0:
+                why = f"{r['trades']} live trades in {self.s.kill_lookback_days:g} days lost ${-r['pnl_usd']:.2f} net ({r['wins']} won)"
+                killed[leg] = {"until": time.time() + self.s.kill_days * 86400, "why": why}
+                self.executor.journal.write("kill_switch", leg=leg, why=why, days=self.s.kill_days)
+                self.log(f"kill switch: {leg} off for {self.s.kill_days:g} days: {why}")
+        _write(self.runner.path, self.runner.state)
+
     def tick(self) -> list[dict]:
+        self._kill_switch()
         card = load_scorecard(self.s)
         fresh = False
         stale = card is not None and (

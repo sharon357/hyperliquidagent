@@ -77,6 +77,13 @@ class Settings:
     day_target_pct: float = 0.0  # the day sleeve stops for the day once it has made this many percent of the account (0 = no target)
     day_stop_pct: float = 0.0  # ... or lost this many (0 = no daily stop)
     profit_target_pct: float = 0.0  # owner's goal in percent of the account: close everything each time this much is gained since the last bank (0 = off)
+    vol_target_pct: float = 40.0  # scale the whole book to this forecast annual volatility (0 = off)
+    vol_scale_max: float = 2.0  # never scale the playbook's sizes by more than this, up or down
+    net_beta_cap: float = 1.0  # most net exposure in BTC terms, as a multiple of equity (0 = off)
+    kill_switch: bool = True  # switch off a strategy whose live trades keep losing (HL_KILL_SWITCH)
+    kill_min_trades: int = 15  # closed live trades needed before it can trigger
+    kill_lookback_days: float = 14.0  # live record it judges
+    kill_days: float = 7.0  # how long the strategy stays off
     stop_cooldown_hours: float = 4.0  # after a stop-out, no re-entry on the same side of that coin for this long, whatever the playbook says (0 = off)
     review_move_pct: float = 3.0  # extra manager review when profit or loss moves this many percent of equity since the last one (0 = off)
     max_trail_pct: float = 0.0  # owner's cap on the trailing and break-even distance, in percent; trades may be tighter, never wider or off (0 = no cap)
@@ -104,6 +111,7 @@ class Settings:
     watch_budget_usd: float = 3.0  # most the watcher may spend on AI calls per UTC day (a guard against bugs)
     watch_min_move_pct: float = 0.3  # smallest fast move against a position that counts as an event
     watch_window_s: float = 30.0  # how fast "fast" is
+    watch_min_stake_pct: float = 0.5  # and the money at stake must be at least this share of equity
     watch_act: bool = True  # let the watcher close trend trades hit by a fast adverse move (the backtested rule)
     watch_act_move_pct: float = 0.7  # size of that move
     watch_act_hours: float = 4.0  # how long that side stays shut afterwards
@@ -186,6 +194,13 @@ def load_settings(env_file: str | None = None) -> Settings:
         max_trail_pct=_float("HL_MAX_TRAIL_PCT", d.max_trail_pct),
         review_move_pct=_float("HL_REVIEW_MOVE_PCT", d.review_move_pct),
         stop_cooldown_hours=max(_float("HL_STOP_COOLDOWN_HOURS", d.stop_cooldown_hours), 0.0),
+        vol_target_pct=max(_float("HL_VOL_TARGET_PCT", d.vol_target_pct), 0.0),
+        vol_scale_max=min(max(_float("HL_VOL_SCALE_MAX", d.vol_scale_max), 1.0), 5.0),
+        net_beta_cap=max(_float("HL_NET_BETA_CAP", d.net_beta_cap), 0.0),
+        kill_switch=_bool("HL_KILL_SWITCH", d.kill_switch),
+        kill_min_trades=int(max(_float("HL_KILL_MIN_TRADES", d.kill_min_trades), 3)),
+        kill_lookback_days=min(max(_float("HL_KILL_LOOKBACK_DAYS", d.kill_lookback_days), 1.0), 30.0),
+        kill_days=min(max(_float("HL_KILL_DAYS", d.kill_days), 0.5), 60.0),
         profit_target_pct=_float("HL_PROFIT_TARGET_PCT", d.profit_target_pct),
         bank_fraction=min(max(_float("HL_BANK_FRACTION", d.bank_fraction), 0.1), 1.0),
         day_intervals=_day,
@@ -209,6 +224,7 @@ def load_settings(env_file: str | None = None) -> Settings:
         watch_budget_usd=max(_float("HL_WATCH_BUDGET_USD", d.watch_budget_usd), 0.0),
         watch_min_move_pct=max(_float("HL_WATCH_MIN_MOVE_PCT", d.watch_min_move_pct), 0.05),
         watch_window_s=min(max(_float("HL_WATCH_WINDOW_S", d.watch_window_s), 5.0), 300.0),
+        watch_min_stake_pct=max(_float("HL_WATCH_MIN_STAKE_PCT", d.watch_min_stake_pct), 0.0),
         watch_act=os.getenv("HL_WATCH_ACT", "yes").strip().lower() not in ("0", "no", "false", "off"),
         watch_act_move_pct=max(_float("HL_WATCH_ACT_MOVE_PCT", d.watch_act_move_pct), 0.2),
         watch_act_hours=min(max(_float("HL_WATCH_ACT_HOURS", d.watch_act_hours), 0.0), 48.0),
