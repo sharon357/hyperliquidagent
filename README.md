@@ -205,7 +205,7 @@ Eight rules were added from Quantpedia, Quant Memo, the awesome-systematic-tradi
 
 `hyperbot serve` runs a watcher next to the autopilot. It streams Hyperliquid's best bid and ask and, when the server can reach it, Binance futures quotes and liquidations for the coins in play, and checks every open position once a second.
 
-- **A move of `HL_WATCH_ACT_MOVE_PCT` (default 0.7%) against a trend trade within `HL_WATCH_WINDOW_S` (30 s), seen on every streaming venue:** the watcher closes the position itself, keeps that side shut for `HL_WATCH_ACT_HOURS` (4), and wakes the AI to say what it did. At most `HL_WATCH_ACT_MAX_PER_DAY` (6) such closes a day. It never opens or adds.
+- **A move of `HL_WATCH_ACT_MOVE_PCT` (default 0.7%) against a trend trade within `HL_WATCH_WINDOW_S` (30 s), seen on every streaming venue:** the watcher closes the position itself, keeps that side shut for `HL_WATCH_ACT_HOURS` (4), and wakes the AI to say what it did. At most `HL_WATCH_ACT_MAX_PER_COIN` (2) such closes per coin and `HL_WATCH_ACT_MAX_PER_DAY` (12) in all per UTC day. It never opens or adds.
 - **The same move against a position that is not a trend trade, or a Binance liquidation burst against a position:** the AI is woken if the money at stake (size x move x a 50% chance it acts) is at least `HL_WATCH_VALUE_RATIO` (5) times the expected cost of a review, priced at DeepSeek's peak or off-peak rate.
 - **Smaller moves** (from `HL_WATCH_MIN_MOVE_PCT`, 0.3%) are only journalled as `watcher` entries for the next review.
 - `HL_WATCH_BUDGET_USD` (3) caps what the watcher may spend on reviews per UTC day, as a guard against a bad feed. `HL_WATCH=no` turns the watcher off; `HL_WATCH_ACT=no` keeps it from closing anything.

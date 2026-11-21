@@ -103,7 +103,8 @@ class Settings:
     watch_act: bool = True  # let the watcher close trend trades hit by a fast adverse move (the backtested rule)
     watch_act_move_pct: float = 0.7  # size of that move
     watch_act_hours: float = 4.0  # how long that side stays shut afterwards
-    watch_act_max_per_day: int = 6  # most such closes per UTC day
+    watch_act_max_per_day: int = 12  # most such closes per UTC day, all coins together (room for a market-wide crash)
+    watch_act_max_per_coin: int = 2  # most such closes per coin per UTC day (stops a bad feed on one coin from looping)
 
     # --- autopilot research
     research_days: float = 180.0
@@ -204,6 +205,7 @@ def load_settings(env_file: str | None = None) -> Settings:
         watch_act_move_pct=max(_float("HL_WATCH_ACT_MOVE_PCT", d.watch_act_move_pct), 0.2),
         watch_act_hours=min(max(_float("HL_WATCH_ACT_HOURS", d.watch_act_hours), 0.0), 48.0),
         watch_act_max_per_day=int(max(_float("HL_WATCH_ACT_MAX_PER_DAY", d.watch_act_max_per_day), 0)),
+        watch_act_max_per_coin=int(max(_float("HL_WATCH_ACT_MAX_PER_COIN", d.watch_act_max_per_coin), 0)),
         research_days=_float("HL_RESEARCH_DAYS", d.research_days),
         # the day sleeve's candle sizes are researched too
         research_intervals=list(dict.fromkeys([i.strip() for i in os.getenv("HL_RESEARCH_INTERVALS", "1h,4h").split(",") if i.strip()] + _day)),

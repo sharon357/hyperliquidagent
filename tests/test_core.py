@@ -889,6 +889,27 @@ def test_watcher_daily_cap_on_closes(stack, monkeypatch):
     assert "BTC moved" in (pilot.runner.watcher_event or "")
 
 
+def test_watcher_per_coin_cap_on_closes(stack):
+    import threading
+    import types
+
+    from hyperbot import auto
+    from hyperbot.watcher import MarketWatcher
+
+    s, data, broker, ex = stack
+    pilot = types.SimpleNamespace(lock=threading.Lock(), executor=ex, runner=auto.PortfolioRunner(s, ex))
+    w = MarketWatcher(s, pilot, log=lambda m: None, binance=False)
+    assert s.watch_act_max_per_coin == 2 and s.watch_act_max_per_day == 12
+    w.acted = {"day": auto.utc_now().strftime("%Y-%m-%d"), "count": 2, "by_coin": {"BTC": 2}}  # BTC already closed twice today
+    w.trend_side = lambda coin: 1
+    ex.set_target("BTC", 2000.0, stop_loss_pct=5.0, source="test")
+    quiet = [100.0 + 0.001 * (i % 3) for i in range(600)]
+    now = _feed(w, "hl", "BTC", quiet + [100.0 - 0.034 * k for k in range(1, 31)])
+    w.decide(now)
+    assert "BTC" in broker.account().positions  # third close on one coin: left to the manager instead
+    assert "BTC moved" in (pilot.runner.watcher_event or "")
+
+
 def test_ai_cost_uses_off_peak_prices():
     from datetime import datetime, timezone
 

@@ -19,7 +19,7 @@ the next hour and 0.6% over four, on every coin and in both halves of the period
 same moves against positions that are not trend trades, were not worth acting on. The watcher then closes
 the position (never opens or adds), keeps that side shut for `watch_act_hours`, and wakes the manager to
 tell it what it did. The move has to show on both venues when both are streaming, so one bad print cannot
-trigger it, and there is a daily cap on such closes.
+trigger it, and there are daily caps on such closes: per coin, and for all coins together.
 """
 
 from __future__ import annotations
@@ -104,7 +104,7 @@ class MarketWatcher:
         self._positions_at = 0.0
         self.binance_ok: bool | None = None
         self._trend: dict[str, tuple[float, int]] = {}
-        self.acted = {"day": "", "count": 0}
+        self.acted = {"day": "", "count": 0, "by_coin": {}}
 
     # ------------------------------------------------------------------ feeds
     def _on_hl(self, msg: dict) -> list:
@@ -297,7 +297,7 @@ class MarketWatcher:
         if self.spent["day"] != day:
             self.spent = {"day": day, "usd": 0.0}
         if self.acted["day"] != day:
-            self.acted = {"day": day, "count": 0}
+            self.acted = {"day": day, "count": 0, "by_coin": {}}
         cost = self.ledger.expected_cycle_cost()
         journal = self.pilot.executor.journal
         best, done = None, []
@@ -307,11 +307,13 @@ class MarketWatcher:
             if now - self.last_event.get(key, 0) < 600:
                 continue  # already raised in the last ten minutes
             self.last_event[key] = now
-            if ev.get("act") and self.s.watch_act and self.acted["count"] < self.s.watch_act_max_per_day:
+            room = self.acted["count"] < self.s.watch_act_max_per_day and self.acted["by_coin"].get(ev["coin"], 0) < self.s.watch_act_max_per_coin
+            if ev.get("act") and self.s.watch_act and room:
                 closed = self.act(ev)
                 ev["acted"] = closed
                 if closed:
                     self.acted["count"] += 1
+                    self.acted["by_coin"][ev["coin"]] = self.acted["by_coin"].get(ev["coin"], 0) + 1
                     done.append(ev)
             # Below the action size, a fast move against a position was not worth acting on in the backtest:
             # log it for the manager's next review instead of paying for one now.
