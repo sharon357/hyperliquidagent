@@ -547,6 +547,14 @@ class PortfolioRunner:
             out.setdefault(coin, {"fraction": 0.0, "stop_loss_pct": None, "take_profit_pct": 0.0, "parts": []})["unknown"] = True
         return out
 
+    def vol_target_pct(self) -> float:
+        """The volatility target in force: the manager's choice inside the owner's range, else the owner's default."""
+        s = self.s
+        if s.vol_target_pct <= 0:
+            return 0.0  # the owner switched the control off
+        chosen = self.state.get("vol_target_pct")
+        return float(min(max(chosen, s.vol_target_min_pct), s.vol_target_max_pct)) if chosen else s.vol_target_pct
+
     def _risk_inputs(self, coins: list[str]):
         """Covariance and BTC betas of the coins' 4h returns, refreshed once a UTC day or when the coin set changes."""
         from . import overlay
@@ -584,17 +592,18 @@ class PortfolioRunner:
         weights = dict(base)
         info: dict = {}
         cov = beta = None
-        if weights and (s.vol_target_pct > 0 or s.net_beta_cap > 0):
+        if weights and (self.vol_target_pct() > 0 or s.net_beta_cap > 0):
             try:
                 cov, beta = self._risk_inputs(list(weights))
             except Exception:
                 cov = beta = None
-        if cov is not None and s.vol_target_pct > 0:
-            scale, vol = overlay.vol_scale(weights, cov, s.vol_target_pct / 100, s.vol_scale_max, self.state.get("vol_scale"), s.vol_scale_min)
+        target = self.vol_target_pct()
+        if cov is not None and target > 0:
+            scale, vol = overlay.vol_scale(weights, cov, target / 100, s.vol_scale_max, self.state.get("vol_scale"), s.vol_scale_min)
             if commit:
                 self.state["vol_scale"] = scale
             weights = {c: w * scale for c, w in weights.items()}
-            info.update(forecast_vol_pct=round(vol * 100, 1), vol_scale=round(scale, 3))
+            info.update(forecast_vol_pct=round(vol * 100, 1), vol_scale=round(scale, 3), vol_target_pct=target)
         weights = {c: w * factor * float(bank.get(c, 1.0)) for c, w in weights.items()}
         if cov is not None and s.net_beta_cap > 0:
             weights, before, after = overlay.cap_net_beta(weights, beta, s.net_beta_cap)
@@ -807,7 +816,7 @@ How the pieces work:
 - After a stop-out (exchange stop, trailing stop or time limit) the same side of that coin is shut for a cooldown, shown with hours left under `cooldown_after_stop` in `get_playbook`. Writing a new playbook does not lift it, and the engine will hold that side flat until it expires; the opposite side is open if the evidence points there. Use the time to look elsewhere instead of re-entering the chop that just stopped you.
 - Call `get_track_record` at every review before writing a playbook. It is the only place you see what your decisions actually earned, after fees, per strategy and timeframe. The research scorecard is a backtest; this is the live result. When a rule or a sleeve keeps losing live over several trades (for example losses several times the size of its wins), cut its weight or drop it even if its backtest looks good, and say so in the rationale. Weigh live results by how many trades they rest on: two trades prove nothing, ten start to.
 - A kill switch in code switches off any strategy@timeframe whose live trades over the last two weeks are a net loss across 15 or more trades, for a week. `get_playbook` lists them under `strategies_switched_off`; the engine ignores them in any playbook, so do not allocate to them, and use the time to back what is working instead.
-- Two portfolio controls in code then resize the whole book, whatever the playbook says (`get_playbook` shows them under `risk_overlay`): a volatility target scales every position so the book's forecast annual volatility is about the owner's target (never more than double, or less than a quarter of, your sizes), and a net cap keeps net exposure in BTC terms (each coin's size x its beta to BTC) within 1x equity by shrinking the side that dominates. A five-year backtest of this book showed that running it at 2x mostly one way lost 98% at the worst point, while these controls kept the edge with no losing year. So your weights set the mix and the relative conviction; the controls set the total. Several correlated shorts will be shrunk together; a long leg that genuinely hedges lets the shorts stay bigger. Because of these controls, the leverage figures elsewhere in these instructions (2x-4x, 5x-10x) describe the weights you write, not the final exposure: on volatile days the book runs far smaller, and that is intended. `risk_scale` still works as your own caution lever on top of them, and a partial bank stays banked until you write a new playbook.
+- Two portfolio controls in code then resize the whole book, whatever the playbook says (`get_playbook` shows them under `risk_overlay`): a volatility target scales every position so the book's forecast annual volatility is about the owner's target (never more than double, or less than a quarter of, your sizes), and a net cap keeps net exposure in BTC terms (each coin's size x its beta to BTC) within 1x equity by shrinking the side that dominates. A five-year backtest of this book showed that running it at 2x mostly one way lost 98% at the worst point, while these controls kept the edge with no losing year. So your weights set the mix and the relative conviction; the controls set the total. Several correlated shorts will be shrunk together; a long leg that genuinely hedges lets the shorts stay bigger. Because of these controls, the leverage figures elsewhere in these instructions (2x-4x, 5x-10x) describe the weights you write, not the final exposure: on volatile days the book runs far smaller, and that is intended. `risk_scale` still works as your own caution lever on top of them, and a partial bank stays banked until you write a new playbook. The volatility target spends a fixed risk budget, so the calmer the coin, the more size it buys: BTC and ETH move about a third as much as most small coins, so the same budget holds about three times the position in them. When the evidence on a major is as good as on an alt, the major gives you more size for the same risk, at a tighter spread. You also choose the risk budget itself: `vol_target_pct` in `set_playbook`, anywhere in the owner's range (`risk_target_range` in `get_playbook`, 40-80% a year). The owner has a high risk appetite and finds small positions too timid: when several independent legs have strong evidence and the market is not stretched or crowded against you, run near the top of the range; come down toward the bottom when the book is one crowded bet, after a big run, in a liquidity scare or a squeeze, or when your live record is losing. The 5-year backtest of this book: 40% kept the worst drawdown near -45%, 60% near -60%, 80% near -80%, so the top of the range is for your best setups, not the default. Say in the report which target you chose and why.
 - An order-book watcher streams Hyperliquid and Binance prices and Binance liquidations every second. When a position is hit by a fast move or a liquidation burst and the money at stake is worth several times the cost of a review, it calls you with the numbers. Binance usually moves first, so a sharp Binance move against a position is an early warning, not noise. Smaller events it only logs: `get_recent_decisions` shows them as `watcher` entries. It also watches aggressive order flow, volume, the top of the book, funding and open interest, and calls you on a short squeeze or long cascade against a position, or a burst of flow against it far beyond normal. Read `get_market_pulse` at every review: it is the only place you see Binance's order flow and liquidations.
 - How far a move has already run, from 4,949 past trend entries (ema_cross, vol_breakout, adaptive_regime on 4h, 20 coins, two years, net of fees and funding, own exits): entries taken after the coin had already moved 5-8% in the trade's direction over the day averaged +2.5% and those after 8%+ averaged +3.3% (73% of all the profit, in both halves of the period) but won only about a third of the time, while entries against the last day's move averaged -0.2%. After a 7-day move of more than 20% in the trade's direction, entries averaged only +0.6% with a typical trade at -5.5%. So a big day is not a reason to skip a trend entry; it is a reason to size for a low win rate and give the stop room to survive a bounce. A large 7-day run is the real sign of exhaustion: be more selective there, or wait for a pullback or retest. Check each candidate's 1-day and 7-day move before sizing it.
 - Smaller coins: over the same two years, trend trades on 15 alts averaged +1.2% (11 of 15 coins positive, steady in both halves; ZEC alone lifts the average a lot, and HYPE, OP and LTC lost) against +1.0% on the majors. But alt trends paid +1.8% a trade when BTC was trending (3%+ over the week) and only +0.6% when BTC was quiet: most of an alt's trend is the market's move, amplified. So when the majors' trend fades, do look across the whole exchange with `scan_market`, `research_coin`, `get_trending` and `search_news`, but go into an alt only when it has its own reason to move (a catalyst, an order book leaning its way, crowded funding on the other side, a clean trend on its own chart), not just because the majors went quiet. Price in the extra cost: wider spreads (often 5-10 bp against under 1 bp on BTC), thinner books and lower leverage caps.
@@ -871,9 +880,10 @@ MANAGER_TOOLS = [
                     },
                 },
                 "risk_scale": {"type": "number", "description": "0 to 1 multiplier on every position"},
+                "vol_target_pct": {"type": "number", "description": "The book's annual volatility target in percent, within the owner's range shown as risk_target_range in get_playbook (0 = keep the current one). Higher = bigger positions for the same weights."},
                 "rationale": {"type": "string", "description": "Why this playbook, and what would make you change it"},
             },
-            "required": ["allocations", "risk_scale", "rationale"],
+            "required": ["allocations", "risk_scale", "vol_target_pct", "rationale"],
             "additionalProperties": False,
         },
     },
@@ -1296,6 +1306,8 @@ class PortfolioAgent(TradingAgent):
             "live_targets": live,
             "blocked_after_stop": self.runner.state["blocked"],
             "risk_overlay": self.runner.state.get("overlay") or "not applied yet",
+            "risk_target_range": {"min_pct": self.s.vol_target_min_pct, "max_pct": self.s.vol_target_max_pct,
+                                  "current_pct": self.runner.vol_target_pct(), "owner_default_pct": self.s.vol_target_pct},
             "strategies_switched_off": {
                 leg: {"why": v["why"], "days_left": round((v["until"] - time.time()) / 86400, 1)} for leg, v in self.runner.killed().items()
             },
@@ -1330,6 +1342,10 @@ class PortfolioAgent(TradingAgent):
     def tool_set_playbook(self, a: dict) -> dict:
         self.runner.state["blocked"].clear()  # a new decision supersedes earlier stop-outs and manual closes
         self.runner.state.pop("bank_factor", None)  # and sizes from scratch: the new weights are what you want now
+        want = float(a.get("vol_target_pct") or 0)
+        if want > 0:
+            lo, hi = self.s.vol_target_min_pct, self.s.vol_target_max_pct
+            self.runner.state["vol_target_pct"] = min(max(want, lo), hi)  # the manager picks its risk inside the owner's range
         _write(self.runner.path, self.runner.state)
         pb, warnings = make_playbook(
             self.s, load_scorecard(self.s), a.get("allocations") or [], a.get("risk_scale", 1.0), a.get("rationale", ""), source="llm"

@@ -1463,6 +1463,28 @@ def test_audit3_kill_switch_exclusions_match_the_coin():
     assert auto.strategy_exits(trades, journal2)[0]["coin"] == "ETH"
 
 
+def test_manager_chooses_its_risk_target_inside_the_owner_range(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "tradable_strategies", lambda: ["tsmom"])
+    monkeypatch.setattr(auto, "load_scorecard", lambda s_: None)
+    runner = auto.PortfolioRunner(s, ex)
+    agent = auto.PortfolioAgent(s, ex, data, client=object(), runner=runner)
+    assert runner.vol_target_pct() == 60.0  # the owner's default
+    alloc = {"coin": "BTC", "interval": "4h", "strategy": "tsmom", "weight": 0.5, "stop_loss_pct": 5, "take_profit_pct": 0}
+    agent.tool_set_playbook({"allocations": [alloc], "risk_scale": 1.0, "vol_target_pct": 75, "rationale": "strong setup"})
+    assert runner.vol_target_pct() == 75.0
+    agent.tool_set_playbook({"allocations": [alloc], "risk_scale": 1.0, "vol_target_pct": 300, "rationale": "yolo"})
+    assert runner.vol_target_pct() == 80.0  # clamped to the owner's ceiling
+    agent.tool_set_playbook({"allocations": [alloc], "risk_scale": 1.0, "vol_target_pct": 0, "rationale": "keep"})
+    assert runner.vol_target_pct() == 80.0  # 0 keeps the current choice
+    assert agent.tool_get_playbook({})["risk_target_range"] == {"min_pct": 40.0, "max_pct": 80.0, "current_pct": 80.0, "owner_default_pct": 60.0}
+    s.vol_target_pct = 0.0
+    assert runner.vol_target_pct() == 0.0  # the owner can still switch the control off
+
+
 def test_ai_cost_uses_off_peak_prices():
     from datetime import datetime, timezone
 
