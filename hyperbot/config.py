@@ -90,6 +90,9 @@ class Settings:
     sprint_max_stop_pct: float = 3.0  # a sprint's stop must be at least this tight
     sprint_min_profit_pct: float = 1.0  # only on a same-side position already this far in profit
     sprint_max_hours: float = 24.0
+    # While a sprint runs, the exchange stop is a backstop this many sprint-stops from its start (for outages);
+    # the sprint's own stop is enforced by code and trims only the sprint, the base keeps its own stop.
+    sprint_backstop_mult: float = 3.0
     sprint_min_gain_x_fees: float = 5.0  # a sprint's take-profit must be at least this many round-trip costs
     bank_daily_reset: bool = True  # the profit-target bank counts from the start of each UTC day
     kill_switch: bool = True  # switch off a strategy whose live trades keep losing (HL_KILL_SWITCH)
@@ -218,6 +221,7 @@ def load_settings(env_file: str | None = None) -> Settings:
         sprint_max_stop_pct=min(max(_float("HL_SPRINT_MAX_STOP_PCT", d.sprint_max_stop_pct), 0.2), 10.0),
         sprint_min_profit_pct=max(_float("HL_SPRINT_MIN_PROFIT_PCT", d.sprint_min_profit_pct), 0.0),
         sprint_max_hours=min(max(_float("HL_SPRINT_MAX_HOURS", d.sprint_max_hours), 0.5), 168.0),
+        sprint_backstop_mult=min(max(_float("HL_SPRINT_BACKSTOP_MULT", d.sprint_backstop_mult), 1.5), 10.0),
         sprint_min_gain_x_fees=max(_float("HL_SPRINT_MIN_GAIN_X_FEES", d.sprint_min_gain_x_fees), 1.0),
         bank_daily_reset=_bool("HL_BANK_DAILY_RESET", d.bank_daily_reset),
         kill_switch=_bool("HL_KILL_SWITCH", d.kill_switch),

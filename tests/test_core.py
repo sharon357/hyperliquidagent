@@ -1506,9 +1506,8 @@ def test_sprint_presses_only_a_winning_trade_sized_by_its_stop(stack, monkeypatc
     winning = {"BTC": Position("BTC", 50.0, 100.0, 101.5)}  # +1.5%
     t = runner.targets(pb, positions=winning)["BTC"]
     assert t["sprint"] and t["fraction"] == pytest.approx(0.5 + 3.0 / 0.5)  # 3% of equity at a 0.5% stop = 6x on top
-    assert t["stop_loss_pct"] == 5.0  # not filled yet: the base keeps its own stop
-    runner.state["sprints"]["BTC|1h|y"]["confirmed"] = True  # (step() does this once the add fills)
-    assert runner.targets(pb, positions=winning)["BTC"]["stop_loss_pct"] == 0.5  # then the whole coin takes the tight stop
+    assert t["stop_loss_pct"] == 5.0  # the base keeps its own stop: the sprint's stop trims only the sprint
+    assert t["sprint_stop_px"] == pytest.approx(101.5 * 0.995) and t["sprint_backstop_px"] == pytest.approx(101.5 * 0.985)
     runner.state["sprints"]["BTC|1h|y"]["since"] -= 25 * 3600  # 25 hours later
     assert not runner.targets(pb, positions=winning)["BTC"].get("sprint")  # the press has ended
 
@@ -1684,7 +1683,7 @@ def test_audit5_a_running_sprint_dropped_from_the_plan_gives_back_the_base_stop(
 
     s, data, broker, ex, runner, pb = _live_sprint(stack, monkeypatch)
     runner.step(pb)
-    assert broker.get_protection("BTC")["stop_px"] > 100.4  # the sprint's tight stop is on
+    assert broker.get_protection("BTC")["stop_px"] == pytest.approx(101.5 * 0.985)  # the sprint's backstop is on
     agent = auto.PortfolioAgent(s, ex, data, client=object(), runner=runner)
     monkeypatch.setattr(auto, "load_scorecard", lambda s_: None)
     agent.tool_set_playbook({"allocations": [], "risk_scale": 1.0, "rationale": "drop it"})  # (validation refuses x/y)
@@ -1741,6 +1740,21 @@ def test_watcher_sees_a_winner_whose_quote_has_not_changed_for_minutes(tmp_path)
     w.book.heard["hl"] = int(now)  # other coins keep the feed alive
     ev = w.decide(now)
     assert ev and ev["kind"] == "winner" and ev["coin"] == "PONS"
+
+
+def test_a_bounce_through_the_sprint_stop_trims_only_the_sprint(stack, monkeypatch):
+    s, data, broker, ex, runner, pb = _live_sprint(stack, monkeypatch)
+    runner.step(pb)
+    big = broker.account().positions["BTC"].size
+    stop = broker.get_protection("BTC")["stop_px"]
+    assert stop < 101.5 * 0.995  # the exchange stop is the backstop, below the sprint's own stop
+    data.prices["BTC"] = 100.9  # through the sprint's 0.5% stop (100.99), nowhere near the backstop
+    runner.step(pb)
+    left = broker.account().positions["BTC"]
+    assert 0 < left.size < big * 0.5  # back to the base position, not closed
+    assert runner.state["sprints"]["BTC|1h|y"]["done"] == "sprint stop hit"
+    assert broker.get_protection("BTC")["stop_px"] < 99.0  # and the base has its own wide stop back
+    assert not runner.state.get("blocked", {}).get("BTC")  # not treated as a stop-out
 
 
 def test_ai_cost_uses_off_peak_prices():
