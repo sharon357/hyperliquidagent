@@ -91,6 +91,15 @@ class Settings:
     llm_price_input: float = 1.32
     llm_price_input_cached: float = 0.044
     llm_price_output: float = 3.96
+    # DeepSeek charges half outside its peak windows (Mon-Fri 01:00-04:00 and 06:00-10:00 UTC).
+    llm_offpeak_factor: float = 0.5  # 1.0 = no off-peak discount
+    llm_peak_hours: str = "1-4,6-10"  # UTC, weekdays only; start inclusive, end exclusive
+    # Order-book watcher (`hyperbot serve`): streams the book and wakes the AI when it is worth it.
+    watch: bool = True
+    watch_value_ratio: float = 5.0  # wake the AI only when the money at stake is this many times the call's cost
+    watch_budget_usd: float = 3.0  # most the watcher may spend on AI calls per UTC day (a guard against bugs)
+    watch_min_move_pct: float = 0.3  # smallest fast move against a position that counts as an event
+    watch_window_s: float = 30.0  # how fast "fast" is
 
     # --- autopilot research
     research_days: float = 180.0
@@ -180,6 +189,13 @@ def load_settings(env_file: str | None = None) -> Settings:
         llm_price_input=_float("HL_LLM_PRICE_INPUT", d.llm_price_input),
         llm_price_input_cached=_float("HL_LLM_PRICE_INPUT_CACHED", d.llm_price_input_cached),
         llm_price_output=_float("HL_LLM_PRICE_OUTPUT", d.llm_price_output),
+        llm_offpeak_factor=min(max(_float("HL_LLM_OFFPEAK_FACTOR", d.llm_offpeak_factor), 0.0), 1.0),
+        llm_peak_hours=os.getenv("HL_LLM_PEAK_HOURS", d.llm_peak_hours),
+        watch=os.getenv("HL_WATCH", "yes").strip().lower() not in ("0", "no", "false", "off"),
+        watch_value_ratio=max(_float("HL_WATCH_VALUE_RATIO", d.watch_value_ratio), 1.0),
+        watch_budget_usd=max(_float("HL_WATCH_BUDGET_USD", d.watch_budget_usd), 0.0),
+        watch_min_move_pct=max(_float("HL_WATCH_MIN_MOVE_PCT", d.watch_min_move_pct), 0.05),
+        watch_window_s=min(max(_float("HL_WATCH_WINDOW_S", d.watch_window_s), 5.0), 300.0),
         research_days=_float("HL_RESEARCH_DAYS", d.research_days),
         # the day sleeve's candle sizes are researched too
         research_intervals=list(dict.fromkeys([i.strip() for i in os.getenv("HL_RESEARCH_INTERVALS", "1h,4h").split(",") if i.strip()] + _day)),

@@ -421,23 +421,23 @@ def test_owner_can_ask_for_a_review_through_the_api(stack, monkeypatch):
     original = pilot.manage
     monkeypatch.setattr(pilot, "manage", lambda c, fresh, event="", **k: (reviews.append(event), original(c, fresh, event, **k))[1])
     svc = Service(s, executor=ex, runner=pilot.runner)
+    asked = lambda: [e for e in reviews if "owner asked" in e]  # routine reviews (e.g. after research) are not counted
 
     pilot.tick()
-    assert reviews == [""]  # the first, routine review
     pilot.tick()
-    assert len(reviews) == 1
+    assert not asked()
 
     assert svc.call("review_now", {"note": "is BTC still a short?"})["status"] == "requested"
     pilot.tick()
-    assert len(reviews) == 2 and "owner asked" in reviews[1] and "BTC still a short" in reviews[1]
+    assert len(asked()) == 1 and "BTC still a short" in asked()[0]
 
     svc.call("review_now", {})  # again straight away: capped, no second paid review
     pilot.tick()
-    assert len(reviews) == 2
+    assert len(asked()) == 1
     pilot.last_owner_review -= auto.AutoPilot.OWNER_REVIEW_GAP + 1
     svc.call("review_now", {})
     pilot.tick()
-    assert len(reviews) == 3
+    assert len(asked()) == 2
 
 
 def test_stop_out_cooldown_survives_a_new_playbook(stack, monkeypatch):
@@ -755,6 +755,90 @@ def test_recorder_reads_binance_futures_streams():
     assert bn(mark, recv_ms=12)[0] == {"t": 11, "rt": 12, "ch": "bn_mark", "c": "BTC", "mark": 100.5, "index": 100.4, "funding": 0.0001}
 
 
+# ------------------------------------------------------------------ order-book watcher
+def _watcher(tmp_path, positions, **settings):
+    import threading
+    import types
+
+    from hyperbot.watcher import MarketWatcher
+
+    s = Settings(state_dir=tmp_path, data_dir=tmp_path, **settings)
+    journal = Journal(tmp_path)
+    executor = types.SimpleNamespace(journal=journal, account=lambda: AccountState(1000.0, 1000.0, 0.0, positions))
+    pilot = types.SimpleNamespace(lock=threading.Lock(), executor=executor, runner=types.SimpleNamespace(state={}, watcher_event=None))
+    return MarketWatcher(s, pilot, log=lambda m: None, binance=False), journal
+
+
+def _feed(w, venue, coin, prices, start=1_000_000):
+    for i, px in enumerate(prices):
+        w.book.quote(venue, coin, (start + i) * 1000, px)
+    return start + len(prices) - 1  # the last second fed
+
+
+def test_watcher_wakes_the_manager_when_the_stake_is_worth_a_review(tmp_path):
+    # $2,000 long; quiet for ten minutes, then down 1% in 30 s: about $10 at stake, a review costs ~$0.06-0.12.
+    w, journal = _watcher(tmp_path, {"BTC": Position("BTC", 20.0, 100.0, 100.0)})
+    quiet = [100.0 + 0.001 * (i % 3) for i in range(600)]
+    now = _feed(w, "hl", "BTC", quiet + [100.0 - 0.034 * k for k in range(1, 31)])
+    ev = w.decide(now)
+    assert ev and ev["kind"] == "fast_move" and ev["move_pct"] > 0.9 and ev["at_stake_usd"] > 5
+    assert w.wake.is_set() and "BTC moved" in w.pilot.runner.watcher_event
+    assert [e["event"] for e in journal.tail(5, kind="watcher")] == ["fast_move"]
+    w.wake.clear()
+    assert w.decide(now + 1) is None and not w.wake.is_set()  # the same event is not raised twice in ten minutes
+
+
+def test_watcher_ignores_small_stakes_and_moves_in_our_favour(tmp_path):
+    # A $40 position: the same 1% drop puts about $0.20 at stake, not worth a review.
+    w, journal = _watcher(tmp_path, {"BTC": Position("BTC", 0.4, 100.0, 100.0)})
+    quiet = [100.0 + 0.001 * (i % 3) for i in range(600)]
+    now = _feed(w, "hl", "BTC", quiet + [100.0 - 0.034 * k for k in range(1, 31)])
+    assert w.decide(now) is None and not w.wake.is_set()
+    assert journal.tail(5, kind="watcher")[0]["worth_a_review"] is False  # still logged for the manager to see
+
+    # A short gains from the same drop: no event at all.
+    w2, j2 = _watcher(tmp_path / "b", {"BTC": Position("BTC", -20.0, 100.0, 100.0)})
+    now = _feed(w2, "hl", "BTC", quiet + [100.0 - 0.034 * k for k in range(1, 31)])
+    assert w2.decide(now) is None and not j2.tail(5, kind="watcher")
+
+
+def test_watcher_daily_budget_stops_reviews_but_not_logging(tmp_path):
+    w, journal = _watcher(tmp_path, {"BTC": Position("BTC", 20.0, 100.0, 100.0), "ETH": Position("ETH", 20.0, 100.0, 100.0)}, watch_budget_usd=0.0)
+    quiet = [100.0 + 0.001 * (i % 3) for i in range(600)]
+    drop = [100.0 - 0.034 * k for k in range(1, 31)]
+    _feed(w, "hl", "BTC", quiet + drop)
+    now = _feed(w, "hl", "ETH", quiet + drop)
+    assert w.decide(now) is None and not w.wake.is_set()
+    assert {e["coin"] for e in journal.tail(5, kind="watcher")} == {"BTC", "ETH"}
+    assert all(e["worth_a_review"] and not e["within_budget"] for e in journal.tail(5, kind="watcher"))
+
+
+def test_watcher_counts_binance_liquidations_against_the_position(tmp_path):
+    w, _ = _watcher(tmp_path, {"BTC": Position("BTC", 50.0, 100.0, 100.0)})
+    now = _feed(w, "hl", "BTC", [100.0] * 10)
+    w.book.liquidation("BTC", now * 1000, "A", 400_000)  # longs force-sold: bad for our long
+    kinds = [e["kind"] for e in w.events(now)]
+    assert "liquidations" in kinds
+    w2, _ = _watcher(tmp_path / "b", {"BTC": Position("BTC", -50.0, 100.0, 100.0)})
+    _feed(w2, "hl", "BTC", [100.0] * 10)
+    w2.book.liquidation("BTC", now * 1000, "A", 400_000)  # the same burst helps a short
+    assert not w2.events(now)
+
+
+def test_ai_cost_uses_off_peak_prices():
+    from datetime import datetime, timezone
+
+    from hyperbot.risk import AICostLedger
+
+    led = AICostLedger(Settings(llm_price_input=1.0, llm_price_input_cached=0.0, llm_price_output=0.0, llm_offpeak_factor=0.5))
+    tue_peak = datetime(2026, 11, 17, 2, 30, tzinfo=timezone.utc)
+    tue_off = datetime(2026, 11, 17, 12, 0, tzinfo=timezone.utc)
+    sat = datetime(2026, 11, 21, 2, 30, tzinfo=timezone.utc)
+    assert led.price(1_000_000, 0, 0, tue_peak) == pytest.approx(1.0)
+    assert led.price(1_000_000, 0, 0, tue_off) == pytest.approx(0.5)
+    assert led.price(1_000_000, 0, 0, sat) == pytest.approx(0.5)  # weekends are off-peak all day
+
+
 # ------------------------------------------------------------------ AI cost and net profit
 def test_ai_cost_is_subtracted_from_profit(stack):
     from hyperbot.agent import TradingAgent
@@ -763,6 +847,7 @@ def test_ai_cost_is_subtracted_from_profit(stack):
 
     s, data, broker, ex = stack
     s.llm_price_input, s.llm_price_input_cached, s.llm_price_output = 1_000_000.0, 100_000.0, 2_000_000.0  # $1 / $0.10 / $2 per token
+    s.llm_offpeak_factor = 1.0  # same price at any hour, so the result does not depend on when the test runs
     client = ScriptedClient(
         [
             {"calls": [("set_target_position", {"coin": "BTC", "target_usd": 5000, "stop_loss_pct": 5, "take_profit_pct": 0, "thesis": "t"})]},

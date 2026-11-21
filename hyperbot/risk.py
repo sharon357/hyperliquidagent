@@ -93,15 +93,42 @@ class AICostLedger:
             return json.loads(self.path.read_text(encoding="utf-8"))
         return {"calls": 0, "cycles": 0, "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0}
 
-    def price(self, prompt: int, cached: int, completion: int) -> float:
+    def peak(self, when: datetime | None = None) -> bool:
+        """Whether `when` (default now) falls in the provider's peak-price window: weekdays, UTC hours in `llm_peak_hours`."""
+        when = when or utc_now()
+        if when.weekday() >= 5:
+            return False
+        for part in str(self.s.llm_peak_hours or "").split(","):
+            try:
+                a, b = (int(x) for x in part.split("-"))
+            except ValueError:
+                continue
+            if a <= when.hour < b:
+                return True
+        return False
+
+    def rate(self, when: datetime | None = None) -> float:
+        """Multiplier on the configured (peak) prices: 1 at peak, `llm_offpeak_factor` otherwise."""
+        return 1.0 if self.peak(when) else self.s.llm_offpeak_factor
+
+    def price(self, prompt: int, cached: int, completion: int, when: datetime | None = None) -> float:
         s = self.s
         fresh = max(prompt - cached, 0)
-        return (fresh * s.llm_price_input + cached * s.llm_price_input_cached + completion * s.llm_price_output) / 1e6
+        full = (fresh * s.llm_price_input + cached * s.llm_price_input_cached + completion * s.llm_price_output) / 1e6
+        return full * self.rate(when)
+
+    def expected_cycle_cost(self, when: datetime | None = None) -> float:
+        """What the next decision cycle will probably cost: the median of the recent ones at peak rates, priced for `when`."""
+        recent = self.load().get("recent_peak_costs") or []
+        base = sorted(recent)[len(recent) // 2] if recent else 0.12
+        return base * self.rate(when)
 
     def add(self, prompt: int, cached: int, completion: int, calls: int) -> float:
         """Record one decision cycle's usage. Returns that cycle's cost in USD."""
         cost = self.price(prompt, cached, completion)
         d = self.load()
+        at_peak = cost / max(self.rate(), 1e-9)
+        d["recent_peak_costs"] = ((d.get("recent_peak_costs") or []) + [round(at_peak, 5)])[-20:]
         d["calls"] += calls
         d["cycles"] += 1
         d["prompt_tokens"] += prompt

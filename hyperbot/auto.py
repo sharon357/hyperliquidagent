@@ -375,6 +375,7 @@ class PortfolioRunner:
         self.state = _read(self.path) or {"applied": {}, "blocked": {}}
         self.review_requested: str | None = None  # set when a stop, target or time limit closes a position
         self.owner_review: str | None = None  # set through the API when the owner asks for a review now
+        self.watcher_event: str | None = None  # set by the order-book watcher when an event is worth a review
 
     def _day_state(self) -> dict:
         """Today's record for the day-trading sleeve. Profit restarts at each UTC midnight; open exposure carries over."""
@@ -672,6 +673,7 @@ How the pieces work:
 - Stops ratchet. Each allocation has a `trail_pct` (the stop follows the best price at that distance) and a `breakeven_at_pct` (once the trade has been that far in profit, the stop is at least the entry price). The stop only ever moves in the position's favour, and its level is remembered per position: rewriting the playbook, resizing, or setting a wider stop does not move it back. `get_playbook` shows each position's current trailing level under `trailing_stops`. Leaving them at 0 uses the account default shown as `default_trailing` in the risk limits; the owner wants gains protected, so the default is a wide trail. If the risk limits show an `owner_trailing_cap` other than "none", the owner has chosen to lock gains in sooner and that cap is applied to every position whatever you set: you may go tighter, never wider or off. Plan for it: expect trend trades to be stopped near break-even on ordinary pullbacks, and use the review you get after each stop-out to decide whether to re-enter. The stop on an open position only ever tightens: a new playbook with a wider stop or trail does not move it back, by design. Never close and reopen a position just to get a looser stop; the round trip pays fees and spread twice and usually costs more than the stop was risking. A position you close with close_position is finished, and the next one on that coin starts with a fresh stop and trail, so close only when you would close anyway. Distance matters. In a 150-day backtest of every strategy on eight coins, a trail at the stop distance with a break-even step cut the average return of the 4h trend strategies from about +15% to about +1%, because normal pullbacks shook positions out of trends they would otherwise have ridden; break-even alone cost more than half; a trail twice as wide roughly matched a plain stop. Drawdowns were smaller with trailing, and mean-reversion strategies did slightly better with it. So: keep trend allocations on a wide trail (about twice the stop distance, which is the default) so a big winner cannot come all the way back, and let the strategy's own signal take them out before that; use a tight trail and early break-even for trades with a defined, limited move (a catalyst pop, a squeeze, a mean-reversion bounce), or when protecting a gain matters more to you than catching the rest of the move.
 - After a stop-out (exchange stop, trailing stop or time limit) the same side of that coin is shut for a cooldown, shown with hours left under `cooldown_after_stop` in `get_playbook`. Writing a new playbook does not lift it, and the engine will hold that side flat until it expires; the opposite side is open if the evidence points there. Use the time to look elsewhere instead of re-entering the chop that just stopped you.
 - Call `get_track_record` at every review before writing a playbook. It is the only place you see what your decisions actually earned, after fees, per strategy and timeframe. The research scorecard is a backtest; this is the live result. When a rule or a sleeve keeps losing live over several trades (for example losses several times the size of its wins), cut its weight or drop it even if its backtest looks good, and say so in the rationale. Weigh live results by how many trades they rest on: two trades prove nothing, ten start to.
+- An order-book watcher streams Hyperliquid and Binance prices and Binance liquidations every second. When a position is hit by a fast move or a liquidation burst and the money at stake is worth several times the cost of a review, it calls you with the numbers. Binance usually moves first, so a sharp Binance move against a position is an early warning, not noise. Smaller events it only logs: `get_recent_decisions` shows them as `watcher` entries.
 - `close_position` closes a coin now and keeps it closed until the strategies flip side or you write a new playbook. Use it to bank a profit or cut a position when your read has changed faster than the strategies will react. Writing a playbook clears every such hold (and any hold left by a stop-out), so that is also how you re-enter.
 - `set_playbook` replaces the whole playbook. Each allocation names a coin, interval and strategy from the scorecard and a weight, which is the fraction of account equity that strategy controls when its signal is fully long or short. Parameters are taken from the research automatically. Several allocations on one coin are netted. `risk_scale` (0 to 1) multiplies every position and is how you express caution without changing the strategy mix. An empty allocation list means the account goes flat.
 - Each cycle starts fresh. Your memory is the journal (`get_recent_decisions`) and the current playbook (`get_playbook`), so put your reasoning and what would change your mind in the rationale and in your final report.
@@ -1134,6 +1136,12 @@ class AutoPilot:
         "the right answer when the thesis is intact and the move is ordinary noise; do not trade just because you were asked. "
     )
 
+    WATCH_ASK = (
+        "The order-book watcher raised this because it judged the money at stake worth a review. Check it against "
+        "the account and the market: is it noise, or has the reason for the trade changed? Then decide: cut, trim, "
+        "tighten the stop, hold, or (if it is a move in your favour that you want more of) add. Doing nothing is a "
+        "valid answer when the thesis holds. "
+    )
     OWNER_REVIEW_GAP = 10 * 60  # reviews on request: at most one per ten minutes, each costs real money
     OWNER_ASK = (
         "The owner wants to see your current thinking. Review the account, your track record and the market as you "
@@ -1306,6 +1314,7 @@ class AutoPilot:
             if abs(move) >= self.s.review_move_pct:
                 event = f"the account has {'gained' if move > 0 else 'lost'} {abs(move):.1f}% of its equity (now ${equity:,.2f}) since your last review"
                 ask = self.MOVE_ASK
+        watched, self.runner.watcher_event = self.runner.watcher_event, None
         asked, self.runner.owner_review = self.runner.owner_review, None
         if asked and time.time() - self.last_owner_review < self.OWNER_REVIEW_GAP:
             asked = None  # a review the owner asked for ran a few minutes ago: don't pay for another yet
@@ -1316,6 +1325,15 @@ class AutoPilot:
             self.last_review_equity, self.last_review_profit = equity, profit
             self.log(f"the owner asked for a review ({asked}): reviewing now")
             self.manage(card, False, event=f"the owner asked for a review now: {asked}", ask=self.OWNER_ASK)
+            with self.lock:
+                results = self.runner.step(load_playbook(self.s))
+        elif watched:
+            # The watcher already weighed this event's value against the cost of a review, and limits
+            # itself per coin and per day, so the half-hour event cooldown does not apply.
+            self.last_event_review = time.time()
+            self.last_review_equity, self.last_review_profit = equity, profit
+            self.log(f"watcher event: {watched}: reviewing now")
+            self.manage(card, False, event=f"the order-book watcher reports: {watched}", ask=self.WATCH_ASK)
             with self.lock:
                 results = self.runner.step(load_playbook(self.s))
         elif event and time.time() - self.last_event_review >= self.event_cooldown:

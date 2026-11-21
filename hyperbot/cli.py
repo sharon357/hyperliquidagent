@@ -766,6 +766,11 @@ def serve(
     pilot = AutoPilot(s, executor, use_llm, parse_duration(review_every), parse_duration(research_every), console.log, lock=lock)
     service = Service(s, executor=executor, runner=pilot.runner, lock=lock)
     wait = parse_duration(tick)
+    wake = threading.Event()  # the watcher sets it to run a tick at once instead of at the next interval
+    if s.watch and use_llm and not executor.dry_run:
+        from .watcher import MarketWatcher
+
+        MarketWatcher(s, pilot, wake, console.log).start()
 
     def loop():
         while True:
@@ -781,7 +786,8 @@ def serve(
                 )
             except Exception as e:  # keep the API up and try again next tick
                 console.log(f"autopilot tick failed ({type(e).__name__}): {e}")
-            time.sleep(wait)
+            wake.wait(wait)
+            wake.clear()
 
     threading.Thread(target=loop, daemon=True, name="autopilot").start()
     port = port or int(os.getenv("PORT", "8787"))
