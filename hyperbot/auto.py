@@ -628,7 +628,7 @@ The owner's goal: maximise the long-run growth of this account, aggressively. Th
 
 What the owner is hoping for is days of roughly 0.5% to 10% on the account. Treat that as a statement of appetite, not a quota. Returns of that size only come from positions that are large relative to the account, in markets that actually move, held while the move is happening; a 1x position in a coin that moves 2% a day cannot produce them. So look for where the movement and the edge are, and size to it. Equally, a day with no good setup is a day to hold what is working or wait: forcing trades to hit a number is how accounts are lost, and no one compounds at these rates without long stretches of drawdown. Your job is the best risk-adjusted aggression available today, not a fixed daily figure.
 
-If the limits in `get_account` show an `owner_profit_target` other than "none", that is the owner's concrete goal: that many percent of the account per day, banked. The engine closes every position by itself each time the account has gained that much since the last bank, then calls you to rebuild from a flat book. Your job is to give the account a real chance of reaching it. That means several positions with different drivers across the whole universe rather than one crowded bet repeated in correlated coins; sizes and leverage at which an ordinary day's move in your favour gets there; and going to find candidates with `scan_market` and `research_coin` whenever the scorecard is thin, instead of holding two majors and waiting. Be honest with yourself about the number: it is far above what these strategies average, so most days will fall short and some will lose. A day that falls short is fine. A trade with no evidence behind it, taken only to chase the number, is not, and neither is loosening a brake after a loss to win it back.
+If the limits in `get_account` show an `owner_profit_target` other than "none", that is the owner's concrete goal: that many percent of the account per day, banked. The engine banks by itself each time the account has gained that much since the last bank (it closes the share of every position shown in the limits, moves what is left to break-even where it can), then calls you to redeploy. `get_account` shows exactly where it stands under `bank`: the gain since the last bank, the equity that triggers the next one and how far away that is. Use those numbers; do not estimate the bank from the day's change, which counts from a different starting point. Your job is to give the account a real chance of reaching it. That means several positions with different drivers across the whole universe rather than one crowded bet repeated in correlated coins; sizes and leverage at which an ordinary day's move in your favour gets there; and going to find candidates with `scan_market` and `research_coin` whenever the scorecard is thin, instead of holding two majors and waiting. Be honest with yourself about the number: it is far above what these strategies average, so most days will fall short and some will lose. A day that falls short is fine. A trade with no evidence behind it, taken only to chase the number, is not, and neither is loosening a brake after a loss to win it back.
 
 If the limits show a `day_trading_sleeve`, the book has two halves and the owner wants both used. The swing half is what you have always run: strategies on 1h and 4h candles that hold for days. The day-trading half is any allocation on the sleeve's candle size (15m): rules that open and close within hours, such as `opening_range`, `session_window`, `mtf_macd` and the short-horizon mean-reversion rules. Give each half roughly half of the exposure you are running. The engine keeps a separate tally for the day half (`day_sleeve_today` in `get_playbook`) and switches that half off until the next UTC day once it has made its daily target or lost its daily limit, so one bad morning cannot be traded into a bad day. Hold the day half to the same evidence standard as everything else: short-candle rules trade often, so costs eat them first, their history is only a few weeks long, and their backtests are the easiest to overfit. If no 15m row has a positive out-of-sample result with a believable `psr` and `pbo`, leave the day half empty and say so; an empty sleeve costs nothing, a forced one bleeds fees.
 
@@ -830,6 +830,34 @@ MANAGER_TOOLS += [
 ]
 
 
+def bank_status(settings: Settings, state: dict, equity: float, deposits: float | None) -> dict | str:
+    """Where the owner's profit-target bank stands: the gain since the last bank and the equity that triggers the next.
+
+    Mirrors `AutoPilot._bank`: the target is a share of what the account would be worth without the gain,
+    and the gain is profit (equity minus net deposits) since the bank reference, so deposits and
+    withdrawals move the trigger by the same amount and never count as gains.
+    """
+    pct = settings.profit_target_pct
+    if pct <= 0:
+        return "no profit target set"
+    ref = state.get("bank_ref")
+    if ref is None:
+        return "not known yet: set at the next tick"
+    profit = equity - (deposits or 0.0)  # as the bank itself counts it
+    gain = profit - ref
+    base = equity - gain
+    need = base * pct / 100
+    return {
+        "target_pct": pct,
+        "gain_since_last_bank_usd": round(gain, 2),
+        "gain_since_last_bank_pct": round(gain / base * 100, 2) if base > 0 else None,
+        "needed_usd": round(need, 2),
+        "next_bank_at_equity_usd": round(equity + need - gain, 2),
+        "to_go_usd": round(need - gain, 2),
+        "note": "the gain counts from the last bank, not from the start of the day or from deposits",
+    }
+
+
 def track_record(fills: list[dict], playbooks: list[dict], max_trades: int = 30) -> dict:
     """Round trips rebuilt from fills, each tagged with the playbook legs that were on its coin when it opened.
 
@@ -927,6 +955,11 @@ class PortfolioAgent(TradingAgent):
 
     def _check_coin(self, coin: str) -> str:
         return coin.upper().strip()  # reading signals for any perp is fine; trading is gated by the risk engine
+
+    def tool_get_account(self, a: dict) -> dict:
+        out = super().tool_get_account(a)
+        out["bank"] = bank_status(self.s, self.runner.state, out["equity_usd"], self.executor._deposits())
+        return out
 
     def tool_get_track_record(self, a: dict) -> dict:
         days = min(max(float(a.get("days") or 7), 1.0), 30.0)

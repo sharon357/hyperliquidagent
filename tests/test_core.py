@@ -910,6 +910,26 @@ def test_watcher_per_coin_cap_on_closes(stack):
     assert "BTC moved" in (pilot.runner.watcher_event or "")
 
 
+def test_bank_status_matches_when_the_bank_fires(stack, monkeypatch):
+    """The manager is shown the exact equity at which the engine banks, and the engine banks there."""
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    s.profit_target_pct = 5.0
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    pilot.runner.state["bank_ref"] = 300.0  # profit when it last banked
+    st = auto.bank_status(s, pilot.runner.state, 10_000.0, 9_500.0)  # profit now 500: gain 200 on a 9,800 base
+    assert st["gain_since_last_bank_usd"] == pytest.approx(200.0)
+    assert st["needed_usd"] == pytest.approx(490.0)
+    assert st["next_bank_at_equity_usd"] == pytest.approx(10_290.0) and st["to_go_usd"] == pytest.approx(290.0)
+    assert pilot._bank(10_289.0, 10_289.0 - 9_500.0) == ""  # a dollar short: nothing
+    assert auto.bank_status(s, {}, 10_000.0, 9_500.0).startswith("not known")
+    s.profit_target_pct = 0.0
+    assert auto.bank_status(s, {"bank_ref": 0.0}, 10_000.0, 0.0) == "no profit target set"
+
+
 def test_ai_cost_uses_off_peak_prices():
     from datetime import datetime, timezone
 
