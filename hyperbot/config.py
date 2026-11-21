@@ -119,7 +119,7 @@ class Settings:
     # Order-book watcher (`hyperbot serve`): streams the book and wakes the AI when it is worth it.
     watch: bool = True
     watch_value_ratio: float = 5.0  # wake the AI only when the money at stake is this many times the call's cost
-    watch_budget_usd: float = 3.0  # most the watcher may spend on AI calls per UTC day (a guard against bugs)
+    watch_budget_usd: float = 5.0  # most the watcher may spend on AI calls per UTC day (a guard against bugs)
     watch_min_move_pct: float = 0.3  # smallest fast move against a position that counts as an event
     watch_window_s: float = 30.0  # how fast "fast" is
     watch_min_stake_pct: float = 0.5  # and the money at stake must be at least this share of equity

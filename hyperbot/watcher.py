@@ -218,7 +218,9 @@ class MarketWatcher:
         self.ledger = AICostLedger(settings)
         self.stop = threading.Event()
         self.last_event: dict[tuple[str, str], float] = {}  # (coin, kind) -> when it last caused an action or a review
-        self.last_logged: dict[tuple[str, str], tuple[float, float]] = {}  # (coin, kind) -> (when, size) last journalled
+        self.last_logged: dict[tuple[str, str], tuple[float, float]] = {}
+        self.sprint_best: dict[str, float] = {}  # best price since each coin's sprint began
+        self.winners_seen: set[str] = set()  # positions already reported as winners (coin|entry)  # (coin, kind) -> (when, size) last journalled
         self.spent = (getattr(getattr(pilot, "runner", None), "state", {}) or {}).get("watcher", {}).get("spent") or {"day": "", "usd": 0.0}
         self.coins: list[str] = []
         self._positions: dict = {}
@@ -400,6 +402,7 @@ class MarketWatcher:
         w = self.s.watch_window_s
         act_at = self.s.watch_act_move_pct / 100
         out = []
+        out += self.sprint_events(now)
         for coin, pos in self.positions().items():
             side = 1 if pos.size > 0 else -1
             notional = abs(pos.notional)
@@ -473,6 +476,71 @@ class MarketWatcher:
                 })
         return out
 
+    def live_price(self, coin: str, now: float) -> float | None:
+        for venue in ("hl", "bn"):
+            with self.book.lock:
+                q = self.book.px.get((venue, coin))
+                last = q[-1] if q else None
+            if last and now - last[0] <= 30:
+                return last[1]
+        return None
+
+    def sprint_events(self, now: float) -> list[dict]:
+        """Two owner-requested triggers on open positions, checked every second:
+        - winner: a position at least `sprint_min_profit_pct` in profit at live prices with no sprint on it, so the
+          manager can decide whether to press it (once per position);
+        - sprint_against: a running sprint has given back half its stop distance from its best price, so the
+          manager can decide quickly whether to hold, cut the press or close."""
+        if not self.s.sprint:
+            return []
+        try:
+            state = self.pilot.runner.state
+            sprints = dict(state.get("sprints", {}))
+        except Exception:
+            return []
+        from .auto import load_playbook
+
+        try:
+            pb = load_playbook(self.s) or {}
+        except Exception:
+            pb = {}
+        stops = {(a["coin"], a["interval"], a["strategy"]): float(a.get("stop_loss_pct") or 0) for a in pb.get("allocations", []) if a.get("sprint")}
+        out = []
+        for coin, pos in self.positions().items():
+            px = self.live_price(coin, now)
+            if not px or not pos.entry_px:
+                continue
+            side = 1 if pos.size > 0 else -1
+            profit_pct = side * (px / pos.entry_px - 1) * 100
+            active = [k for k in sprints if k.split("|")[0] == coin]
+            if not active:
+                if profit_pct >= self.s.sprint_min_profit_pct:
+                    out.append({
+                        "kind": "winner", "coin": coin, "profit_pct": round(profit_pct, 2), "position_usd": round(pos.notional, 2),
+                        "entry_px": pos.entry_px, "price": px, "always_review": True, "at_stake_usd": round(abs(pos.notional) * profit_pct / 100, 2),
+                        "dedupe": f"{coin}|{pos.entry_px:.6g}",
+                        "what": f"{coin} {'long' if side > 0 else 'short'} is {profit_pct:.2f}% in profit (${abs(pos.notional) * profit_pct / 100:.2f}): "
+                                f"a winner with no sprint on it. Decide whether to press it with a sprint and at what risk",
+                    })
+                continue
+            best = self.sprint_best.setdefault(coin, px)
+            best = max(best, px) if side > 0 else min(best, px)
+            self.sprint_best[coin] = best
+            stop = max((stops.get(tuple(k.split("|")), 0.0) for k in active), default=0.0) or self.s.sprint_max_stop_pct
+            given_back = side * (best / px - 1) * 100  # how far price has come back from the sprint's best, %
+            if given_back >= 0.5 * stop:
+                out.append({
+                    "kind": "sprint_against", "coin": coin, "given_back_pct": round(given_back, 2), "stop_pct": stop,
+                    "profit_pct": round(profit_pct, 2), "position_usd": round(pos.notional, 2), "always_review": True,
+                    "at_stake_usd": round(abs(pos.notional) * stop / 100, 2),
+                    "what": f"the {coin} sprint has given back {given_back:.2f}% from its best (half its {stop:g}% stop); position "
+                            f"{profit_pct:+.2f}% from entry. Decide now: hold the press, cut it, or close",
+                })
+        for coin in list(self.sprint_best):
+            if not any(k.split("|")[0] == coin for k in sprints):
+                self.sprint_best.pop(coin, None)
+        return out
+
     def act(self, ev: dict) -> bool:
         """Close the position the event hit and keep that side shut for `watch_act_hours`. True if it was closed."""
         from .auto import _write
@@ -516,10 +584,13 @@ class MarketWatcher:
         journal = self.pilot.executor.journal
         best, done = None, []
         act_at = self.s.watch_act_move_pct
-        for ev in sorted(evs, key=lambda e: -e["at_stake_usd"]):
+        for ev in sorted(evs, key=lambda e: (not e.get("always_review"), -e["at_stake_usd"])):
             key = (ev["coin"], ev["kind"])
-            if now - self.last_event.get(key, 0) < 600:
-                continue  # already acted on or reviewed in the last ten minutes
+            if ev["kind"] == "winner" and ev.get("dedupe") in self.winners_seen:
+                continue  # each winning position is reported once
+            quiet = 1800 if ev["kind"] == "sprint_against" else 600
+            if now - self.last_event.get(key, 0) < quiet:
+                continue  # already acted on or reviewed recently
             room = self.acted["count"] < self.s.watch_act_max_per_day and self.acted["by_coin"].get(ev["coin"], 0) < self.s.watch_act_max_per_coin
             if ev.get("act") and self.s.watch_act and room:
                 closed = self.act(ev)
@@ -538,7 +609,7 @@ class MarketWatcher:
             # Worth a review only if the money at stake is several times its cost AND a meaningful share of the
             # account (routine BTC liquidation bursts on a small position are not worth waking the manager for).
             floor = self.s.watch_min_stake_pct / 100 * float(getattr(self, "_equity", 0.0) or 0.0)
-            worth = not log_only and ev["at_stake_usd"] >= max(self.s.watch_value_ratio * cost, floor)
+            worth = ev.get("always_review") or (not log_only and ev["at_stake_usd"] >= max(self.s.watch_value_ratio * cost, floor))
             affordable = self.spent["usd"] + cost <= self.s.watch_budget_usd
             ev.update(review_cost_usd=round(cost, 4), worth_a_review=worth, within_budget=affordable)
             # Journal each event once per 10 minutes, or again as soon as it has grown 50%: a 0.7% move builds
@@ -555,6 +626,8 @@ class MarketWatcher:
                 # Whether it gets the review or is folded into the one that does (or the budget is spent), an
                 # event that deserved a review starts its quiet period: no repeat every second.
                 self.last_event[key] = now
+                if ev["kind"] == "winner" and affordable:
+                    self.winners_seen.add(ev["dedupe"])
                 if affordable and best is None:
                     best = ev
                 elif not affordable:

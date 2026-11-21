@@ -1069,10 +1069,12 @@ def test_watcher_ignores_small_stakes_and_moves_in_our_favour(tmp_path):
     assert w.decide(now) is None and not w.wake.is_set()
     assert journal.tail(5, kind="watcher")[0]["worth_a_review"] is False  # still logged for the manager to see
 
-    # A short gains from the same drop: no event at all.
+    # A short gains from the same drop: nothing against it; only the "winner" alert (a press is possible).
     w2, j2 = _watcher(tmp_path / "b", {"BTC": Position("BTC", -20.0, 100.0, 100.0)})
     now = _feed(w2, "hl", "BTC", quiet + [100.0 - 0.034 * k for k in range(1, 31)])
-    assert w2.decide(now) is None and not j2.tail(5, kind="watcher")
+    ev = w2.decide(now)
+    assert ev is not None and ev["kind"] == "winner"
+    assert {e["event"] for e in j2.tail(5, kind="watcher")} == {"winner"}
 
 
 def test_watcher_daily_budget_stops_reviews_but_not_logging(tmp_path):
@@ -1534,6 +1536,23 @@ def test_bank_counts_from_the_start_of_each_day(stack):
     pilot.runner.state.update(bank_ref=300.0, bank_day="2000-01-01")  # an old reference from another day
     assert pilot._bank(10_000.0, 100.0) == ""  # the first look today only resets the reference
     assert pilot.runner.state["bank_ref"] == 100.0 and pilot.runner.state["bank_day"] == auto.utc_now().strftime("%Y-%m-%d")
+
+
+def test_watcher_reports_a_winner_once_and_a_sprint_turning_against_us(tmp_path):
+    w, journal = _watcher(tmp_path, {"BTC": Position("BTC", 20.0, 100.0, 100.0)})
+    now = _feed(w, "hl", "BTC", [100.0] * 5 + [101.2])  # long +1.2%
+    ev = w.decide(now)
+    assert ev and ev["kind"] == "winner" and "sprint" in w.pilot.runner.watcher_event
+    w.wake.clear()
+    assert w.decide(now + 700) is None and not w.wake.is_set()  # the same position is reported once
+    # a sprint is now running on it (no saved playbook, so its stop is the 3% maximum): price runs to 102, then
+    # falls back 1.6%, more than half the stop
+    w.pilot.runner.state["sprints"] = {"BTC|1h|x": {"since": now}}
+    _feed(w, "hl", "BTC", [102.0], start=int(now + 701))
+    w.events(now + 701)
+    later = _feed(w, "hl", "BTC", [100.4], start=int(now + 702))
+    against = [e for e in w.events(later) if e["kind"] == "sprint_against"]
+    assert against and against[0]["given_back_pct"] >= 1.5
 
 
 def test_ai_cost_uses_off_peak_prices():
