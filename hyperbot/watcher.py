@@ -528,7 +528,20 @@ class MarketWatcher:
             self.sprint_best[coin] = best
             stop = max((stops.get(tuple(k.split("|")), 0.0) for k in active), default=0.0) or self.s.sprint_max_stop_pct
             given_back = side * (best / px - 1) * 100  # how far price has come back from the sprint's best, %
-            if given_back >= 0.5 * stop:
+            flow_z, flow_net = self.book.flow_z("bn", coin, 60, now)
+            if flow_z is None:
+                flow_z, flow_net = self.book.flow_z("hl", coin, 60, now)
+            hard_flow = flow_z is not None and -side * flow_z >= 5 and -side * flow_net > 0
+            if given_back >= 0.75 * stop or (hard_flow and given_back > 0):
+                out.append({
+                    "kind": "sprint_cut", "coin": coin, "given_back_pct": round(given_back, 2), "stop_pct": stop,
+                    "flow_z": None if flow_z is None else round(flow_z, 1), "keys": active, "always_review": True,
+                    "position_usd": round(pos.notional, 2), "at_stake_usd": round(abs(pos.notional) * stop / 100, 2),
+                    "what": f"the code CUT the {coin} sprint: it gave back {given_back:.2f}% of a {stop:g}% stop"
+                            + (f" with a burst of {'selling' if side > 0 else 'buying'} against it" if hard_flow else "")
+                            + "; the base position is kept",
+                })
+            elif given_back >= 0.5 * stop:
                 out.append({
                     "kind": "sprint_against", "coin": coin, "given_back_pct": round(given_back, 2), "stop_pct": stop,
                     "profit_pct": round(profit_pct, 2), "position_usd": round(pos.notional, 2), "always_review": True,
@@ -540,6 +553,35 @@ class MarketWatcher:
             if not any(k.split("|")[0] == coin for k in sprints):
                 self.sprint_best.pop(coin, None)
         return out
+
+    def cut_sprint(self, ev: dict) -> bool:
+        """Switch the coin's sprint legs off and trade the coin back to its base size at once (risk-reducing only)."""
+        from .auto import _write, load_playbook
+
+        runner = self.pilot.runner
+        with self.pilot.lock:
+            for k in ev.get("keys", []):
+                runner.state.setdefault("sprints", {}).setdefault(k, {})["cut"] = True
+            try:
+                pb = load_playbook(self.s) or {"allocations": []}
+                acct = self.pilot.executor.account()
+                t = runner.targets(pb, positions=acct.positions).get(ev["coin"], {"fraction": 0.0, "stop_loss_pct": None})
+                pos = acct.positions.get(ev["coin"])
+                target = t["fraction"] * acct.equity
+                if pos and abs(target) < abs(pos.notional):  # only ever smaller
+                    res = self.pilot.executor.set_target(ev["coin"], target, stop_loss_pct=t.get("stop_loss_pct") or None,
+                                                         source="watcher", reason=f"watcher: {ev['what']}")
+                    ok = res.get("status") == "executed"
+                else:
+                    ok = True
+            except Exception as e:
+                ok = False
+                self.pilot.executor.journal.write("error", coin=ev["coin"], error=f"sprint cut failed: {type(e).__name__}: {e}")
+            if getattr(runner, "path", None):
+                _write(runner.path, runner.state)
+        self.pilot.executor.journal.write("watcher_action", coin=ev["coin"], done=ok, action="sprint_cut", why=ev["what"])
+        self.log(f"watcher: {ev['what']}")
+        return ok
 
     def act(self, ev: dict) -> bool:
         """Close the position the event hit and keep that side shut for `watch_act_hours`. True if it was closed."""
@@ -588,11 +630,17 @@ class MarketWatcher:
             key = (ev["coin"], ev["kind"])
             if ev["kind"] == "winner" and ev.get("dedupe") in self.winners_seen:
                 continue  # each winning position is reported once
-            quiet = 1800 if ev["kind"] == "sprint_against" else 600
+            quiet = 1800 if ev["kind"] in ("sprint_against", "sprint_cut") else 600
             if now - self.last_event.get(key, 0) < quiet:
                 continue  # already acted on or reviewed recently
             room = self.acted["count"] < self.s.watch_act_max_per_day and self.acted["by_coin"].get(ev["coin"], 0) < self.s.watch_act_max_per_coin
-            if ev.get("act") and self.s.watch_act and room:
+            if ev["kind"] == "sprint_cut":
+                ev["acted"] = self.cut_sprint(ev)
+                if ev["acted"]:
+                    done.append(ev)
+                else:
+                    self.last_event[key] = now - 600 + 60  # try again in a minute
+            elif ev.get("act") and self.s.watch_act and room:
                 closed = self.act(ev)
                 ev["acted"] = closed
                 if not closed:
@@ -641,7 +689,7 @@ class MarketWatcher:
             # Tell the manager what the code just did, whatever the budget says: it must know its book changed.
             self.spent["usd"] += cost
             self.pilot.runner.watcher_event = (
-                "the watcher CLOSED " + "; ".join(f"{e['coin']} ({e['what']})" for e in done)
+                "the watcher acted: " + "; ".join(f"{'CUT the sprint on' if e['kind'] == 'sprint_cut' else 'CLOSED'} {e['coin']} ({e['what']})" for e in done)
                 + f". This is the tested rule for trend trades hit by a fast move; that side of each coin is shut for "
                 f"{self.s.watch_act_hours:g}h. Decide what the freed capital should do and whether the rest of the book is still right"
             )

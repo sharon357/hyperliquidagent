@@ -1555,6 +1555,55 @@ def test_watcher_reports_a_winner_once_and_a_sprint_turning_against_us(tmp_path)
     assert against and against[0]["given_back_pct"] >= 1.5
 
 
+def test_sprint_needs_a_target_far_above_fees(stack):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    s.taker_fee, s.slippage_bps = 0.00045, 1.0  # 0.11% round trip
+    base = {"coin": "BTC", "interval": "4h", "strategy": "tsmom", "weight": 0.1, "stop_loss_pct": 0.5, "sprint": True}
+    pb, warnings = auto.make_playbook(s, None, [{**base, "take_profit_pct": 0.3}])
+    assert not pb["allocations"] and "5x" in warnings[-1]  # 0.3% does not clear 5 x 0.11%
+    pb, _ = auto.make_playbook(s, None, [{**base, "take_profit_pct": 1.0}])
+    assert pb["allocations"][0]["sprint"] is True
+    pb, _ = auto.make_playbook(s, None, [{**base, "take_profit_pct": 1.0, "stop_loss_pct": 0.1}])
+    assert pb["allocations"][0]["stop_loss_pct"] == 0.3  # a stop tighter than ordinary noise is widened
+
+
+def test_watcher_cuts_a_sprint_that_turns_hard_against_us(stack, monkeypatch):
+    import threading
+    import types
+
+    from hyperbot import auto
+    from hyperbot.watcher import MarketWatcher
+
+    s, data, broker, ex = stack
+    s.core_coins, s.max_position_pct = ["BTC"], 1000.0
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    runner = auto.PortfolioRunner(s, ex)
+    pb = {"allocations": [
+        {"coin": "BTC", "interval": "4h", "strategy": "x", "params": {}, "weight": 0.5, "stop_loss_pct": 5.0},
+        {"coin": "BTC", "interval": "1h", "strategy": "y", "params": {}, "weight": 0.1, "stop_loss_pct": 0.5, "sprint": True},
+    ]}
+    monkeypatch.setattr(auto, "load_playbook", lambda s_: pb)
+    data.prices["BTC"] = 100.0
+    ex.set_target("BTC", 5000.0, stop_loss_pct=5.0)
+    data.prices["BTC"] = 101.5
+    big = runner.targets(pb, positions=broker.account().positions)["BTC"]["fraction"]
+    ex.set_target("BTC", big * broker.account().equity, stop_loss_pct=0.5)  # the sprint is on
+    w = MarketWatcher(s, types.SimpleNamespace(lock=threading.Lock(), executor=ex, runner=runner), log=lambda m: None, binance=False)
+    now = _feed(w, "hl", "BTC", [101.5] * 5 + [102.0])
+    w.events(now)
+    data.prices["BTC"] = 101.6
+    later = _feed(w, "hl", "BTC", [101.6], start=int(now + 1))  # gave back 0.39% of a 0.5% stop (> 75%)
+    w._positions_at = 0.0
+    ev = w.decide(later)
+    assert ev and ev["kind"] == "sprint_cut"
+    left = broker.account().positions["BTC"].notional
+    assert left < big * broker.account().equity * 0.5 and left > 0  # back to the base position, not closed
+    assert "CUT the sprint on BTC" in runner.watcher_event
+
+
 def test_ai_cost_uses_off_peak_prices():
     from datetime import datetime, timezone
 
