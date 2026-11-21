@@ -560,12 +560,17 @@ class PortfolioRunner:
                     t[key] = new
             t["parts"].append(f"{a['strategy']}@{a['interval']}={sig:+.2f}" + (" (day sleeve off until tomorrow)" if in_day_sleeve and day_off else ""))
         out = self._overlay(out, playbook.get("risk_scale", 1.0) * self.s.exposure_multiplier, commit=commit)
-        self._sprints(out, sprints, positions, commit, playbook.get("risk_scale", 1.0) * self.s.exposure_multiplier)
+        self._sprints(out, sprints, positions, commit, playbook.get("risk_scale", 1.0) * self.s.exposure_multiplier, unknown)
+        # Sprints a playbook rewrite removed while they were running: end them properly (restore the base stop).
+        for coin, info in list(self.state.get("sprint_end_pending", {}).items()):
+            t = out.setdefault(coin, {"fraction": 0.0, "stop_loss_pct": None, "take_profit_pct": 0.0, "parts": []})
+            t["sprint_ended"] = info.get("why", "playbook rewritten")
+            t["sprint_trail_before"] = info.get("trail_before")
         for coin in unknown:
             out.setdefault(coin, {"fraction": 0.0, "stop_loss_pct": None, "take_profit_pct": 0.0, "parts": []})["unknown"] = True
         return out
 
-    def _sprints(self, out: dict, legs: list[dict], positions: dict | None, commit: bool, factor: float = 1.0) -> None:
+    def _sprints(self, out: dict, legs: list[dict], positions: dict | None, commit: bool, factor: float = 1.0, unknown: set | None = None) -> None:
         """Add sprint legs: short-term leverage on a trade that is already winning.
 
         A sprint STARTS when the coin's position is on the same side as the leg, the base legs still want that
@@ -578,9 +583,21 @@ class PortfolioRunner:
         off until the manager writes a new playbook.
         """
         s = self.s
+        state = self.state.setdefault("sprints", {})
+        # A running sprint whose leg is no longer in the playbook (dropped by the manager, refused by validation,
+        # or sprints switched off) ends here, so its tight stop goes and the base's own trail comes back.
+        live_keys = {f"{a['coin']}|{a['interval']}|{a['strategy']}" for a in legs} if s.sprint else set()
+        for key, st in list(state.items()):
+            coin = key.split("|")[0]
+            if key in live_keys or not st.get("on") or st.get("done") or coin in (unknown or set()):
+                continue
+            if commit:
+                state[key] = {**st, "on": False, "done": "no longer in the playbook"}
+                t_end = out.setdefault(coin, {"fraction": 0.0, "stop_loss_pct": None, "take_profit_pct": 0.0, "parts": []})
+                t_end["sprint_ended"] = "no longer in the playbook"
+                t_end["sprint_trail_before"] = st.get("trail_before")
         if not legs or not s.sprint:
             return
-        state = self.state.setdefault("sprints", {})
         bank = self.state.get("bank_factor", {})
         killed = self.killed()
         now = time.time()
@@ -593,16 +610,25 @@ class PortfolioRunner:
             def end(why: str) -> None:
                 if commit and was_on:
                     state[key] = {**st, "on": False, "done": why}
-                    out.setdefault(a["coin"], {"fraction": 0.0, "stop_loss_pct": None, "take_profit_pct": 0.0, "parts": []})["sprint_ended"] = why
+                    t_end = out.setdefault(a["coin"], {"fraction": 0.0, "stop_loss_pct": None, "take_profit_pct": 0.0, "parts": []})
+                    t_end["sprint_ended"] = why
+                    t_end["sprint_trail_before"] = st.get("trail_before")
 
             if f"{a['strategy']}@{a['interval']}" in killed or a.get("interval") not in s.research_intervals:
                 end("strategy switched off")
                 continue
+            if st.get("cut") and was_on:
+                end("cut by the watcher")  # restores the base stop
+                continue
             if st.get("cut") or st.get("done"):
                 continue  # this press is over; a new playbook starts a new one
+            if a["coin"] in (unknown or set()):
+                continue  # the base signal is unavailable this tick: hold everything as it is, end nothing
             sig = self._signal(a)
             pos = (positions or {}).get(a["coin"])
             base = out.get(a["coin"], {}).get("fraction", 0.0)
+            if sig is None:
+                continue  # the sprint's own data is unavailable: hold, don't end it on missing data
             if not sig or pos is None:
                 end("signal or position gone")
                 continue
@@ -624,22 +650,32 @@ class PortfolioRunner:
                     continue  # not a winner (yet)
                 start_px = pos.mark_px
                 if commit:
-                    state[key] = {"on": True, "since": now, "start_px": start_px}
+                    # Not confirmed until the add actually fills (step() checks); the base's trail is saved so the
+                    # sprint's end can put it back instead of losing it.
+                    trail = self.state.get("trail", {}).get(a["coin"])
+                    state[key] = {"on": True, "since": now, "start_px": start_px, "confirmed": False,
+                                  "trail_before": dict(trail) if trail else None}
             stop = float(a["stop_loss_pct"])
             core = not s.core_coins or a["coin"] in s.core_coins
             cap = (s.max_position_pct if core else min(s.max_position_pct, s.max_alt_position_pct)) / 100
             risk = min(float(a.get("sprint_risk_pct") or s.sprint_risk_pct), s.sprint_risk_pct)
-            size = min(risk / stop, cap) * max(min(factor, 1.0), 0.0) * float(bank.get(a["coin"], 1.0))
-            chosen.append((a, side, size, stop, start_px))
-        total = sum(size * stop for _, _, size, stop, _ in chosen)
+            round_trip = 2 * (s.taker_fee + s.slippage_bps / 1e4) * 100  # % of notional, paid whether it wins or not
+            size = min(risk / (stop + round_trip), cap) * max(min(factor, 1.0), 0.0) * float(bank.get(a["coin"], 1.0))
+            chosen.append((a, side, size, stop, start_px, key))
+        total = sum(size * stop for _, _, size, stop, _, _ in chosen)
         k = min(1.0, s.sprint_total_risk_pct / total) if total else 1.0
-        for a, side, size, stop, start_px in chosen:
+        for a, side, size, stop, start_px, key in chosen:
             t = out.setdefault(a["coin"], {"fraction": 0.0, "stop_loss_pct": stop, "take_profit_pct": 0.0, "parts": []})
             t["fraction"] += side * size * k
-            t["stop_loss_pct"] = min(x for x in (t.get("stop_loss_pct") or stop, stop) if x)  # the press brings the tight stop
+            if state.get(key, {}).get("confirmed"):
+                # The press brings the tight stop, but only once it has really filled; until then the base keeps its
+                # own (the trail rule applies the sprint's stop the moment step() confirms the fill).
+                t["stop_loss_pct"] = min(x for x in (t.get("stop_loss_pct") or stop, stop) if x)
             t["parts"].append(f"SPRINT {a['strategy']}@{a['interval']} {side * size * k:+.2f}x (stop {stop:g}% from {start_px:.6g} = {size * k * stop:.1f}% of equity)")
             t["sprint"] = True
             t["sprint_stop_px"] = start_px * (1 - side * stop / 100)  # measured from the sprint's start, not the averaged entry
+            t.setdefault("sprint_keys", []).append(key)
+            t["sprint_confirmed"] = bool(state.get(key, {}).get("confirmed"))
 
     def vol_target_pct(self) -> float:
         """The volatility target in force: the manager's choice inside the owner's range, else the owner's default."""
@@ -761,7 +797,7 @@ class PortfolioRunner:
             trail = cap if trail <= 0 else min(trail, cap)
             breakeven = cap if breakeven <= 0 else min(breakeven, cap)
         candidates = [st["stop"]] if st["stop"] else []
-        if t.get("sprint") and t.get("sprint_stop_px"):
+        if t.get("sprint") and t.get("sprint_stop_px") and t.get("sprint_confirmed", True):
             # While a sprint runs the coin's stop is the sprint's, measured from where the press began; the
             # live stop never loosens (the averaged entry would put it far wider than the risk it was sized for).
             candidates.append(float(t["sprint_stop_px"]))
@@ -838,7 +874,13 @@ class PortfolioRunner:
                 frac, sign = 0.0, 0  # stopped out on this side recently: a new playbook does not lift this
             ended = t.get("sprint_ended")
             if ended:
-                self.state.get("trail", {}).pop(coin, None)  # the sprint's tight stop goes; the base trade's comes back
+                # The sprint's tight stop goes; the base trade's own trail (saved when the sprint began) comes back.
+                before = t.get("sprint_trail_before")
+                if before:
+                    self.state.setdefault("trail", {})[coin] = dict(before)
+                else:
+                    self.state.get("trail", {}).pop(coin, None)
+                self.state.get("sprint_end_pending", {}).pop(coin, None)
             res = self.executor.set_target(
                 coin,
                 frac * acct.equity if sign else 0.0,
@@ -849,6 +891,21 @@ class PortfolioRunner:
                 refresh_protection=bool(ended),
             )
             now = self.executor.broker.account().positions.get(coin) if not self.executor.dry_run else None
+            if t.get("sprint") and not t.get("sprint_confirmed"):
+                # A sprint counts (and its tight stop applies) only once the add has really filled: a rejected,
+                # clamped or band-skipped add must not tighten the base's stop.
+                # Any real fill counts, even one the leverage cap clipped; compare sizes so a price move is not a fill.
+                prev_size = abs(acct.positions[coin].size) if coin in acct.positions else 0.0
+                grew = now is not None and abs(now.size) > prev_size * 1.001 and (abs(now.size) - prev_size) * now.mark_px >= 0.5 * self.s.min_order_usd
+                for key in t.get("sprint_keys", []):
+                    entry = self.state.get("sprints", {}).get(key)
+                    if entry is None:
+                        continue
+                    if grew:
+                        entry["confirmed"] = True
+                    else:
+                        self.state["sprints"].pop(key, None)  # did not fill: try again on a later tick
+                t = {**t, "sprint_confirmed": True} if grew else {**t, "sprint": False}
             if not self.executor.dry_run and self._trail(coin, t, now) == "closed":
                 blocked[coin] = int(np.sign(now.size))  # exited on the trailing stop: stay out like any stop-out
                 self._cool(coin, blocked[coin], now.entry_px, now.mark_px)
@@ -919,7 +976,7 @@ How the pieces work:
 - After a stop-out (exchange stop, trailing stop or time limit) the same side of that coin is shut for a cooldown, shown with hours left under `cooldown_after_stop` in `get_playbook`. Writing a new playbook does not lift it, and the engine will hold that side flat until it expires; the opposite side is open if the evidence points there. Use the time to look elsewhere instead of re-entering the chop that just stopped you.
 - Call `get_track_record` at every review before writing a playbook. It is the only place you see what your decisions actually earned, after fees, per strategy and timeframe. The research scorecard is a backtest; this is the live result. When a rule or a sleeve keeps losing live over several trades (for example losses several times the size of its wins), cut its weight or drop it even if its backtest looks good, and say so in the rationale. Weigh live results by how many trades they rest on: two trades prove nothing, ten start to.
 - A kill switch in code switches off any strategy@timeframe whose live trades over the last two weeks are a net loss across 15 or more trades, for a week. `get_playbook` lists them under `strategies_switched_off`; the engine ignores them in any playbook, so do not allocate to them, and use the time to back what is working instead.
-- Two portfolio controls in code then resize the whole book, whatever the playbook says (`get_playbook` shows them under `risk_overlay`): a volatility target scales every position so the book's forecast annual volatility is about the owner's target (never more than double, or less than a quarter of, your sizes), and a net cap keeps net exposure in BTC terms (each coin's size x its beta to BTC) within the owner's cap (net_beta values under `risk_overlay`) by shrinking the side that dominates. A five-year backtest of this book showed that running it at 2x mostly one way lost 98% at the worst point, while these controls kept the edge with no losing year. So your weights set the mix and the relative conviction; the controls set the total. Several correlated shorts will be shrunk together; a long leg that genuinely hedges lets the shorts stay bigger. Because of these controls, the leverage figures elsewhere in these instructions (2x-4x, 5x-10x) describe the weights you write, not the final exposure: on volatile days the book runs far smaller, and that is intended. `risk_scale` still works as your own caution lever on top of them, and a partial bank stays banked until you write a new playbook. The volatility target spends a fixed risk budget, so the calmer the coin, the more size it buys: BTC and ETH move about a third as much as most small coins, so the same budget holds about three times the position in them. When the evidence on a major is as good as on an alt, the major gives you more size for the same risk, at a tighter spread. You also choose the risk budget itself: `vol_target_pct` in `set_playbook`, anywhere in the owner's range (`risk_target_range` in `get_playbook` shows it). The owner has a high risk appetite and finds small positions too timid: when several independent legs have strong evidence and the market is not stretched or crowded against you, run near the top of the range; come down toward the bottom when the book is one crowded bet, after a big run, in a liquidity scare or a squeeze, or when your live record is losing. The 5-year backtest of this book: 40% kept the worst drawdown near -45%, 60% near -60%, 80% near -80%, so the top of the range is for your best setups, not the default. Say in the report which target you chose and why. Sprints are your short-term leverage tool, for the owner's appetite for quick, bigger gains: set `sprint: true` on a leg to press a trade that is already winning (a same-side position on that coin at least 1% in profit). The engine sizes it so its stop costs 3% of equity, which is up to 10x on BTC, ETH and SOL with a tight stop and up to 3x on other coins, outside the volatility target; all sprints together risk at most 9%, each lasts at most 24 hours, and the whole coin's stop becomes the sprint's tight stop (which, on a position already in profit, locks that profit in). There is no daily limit on how many you run one after another. You choose each sprint's leverage through `sprint_risk_pct` (up to 3% of equity at risk) and its stop: a 1% risk with a 0.5% stop is 2x, a 3% risk with a 0.3% stop is 10x. The watcher checks every position every second and calls you the moment one becomes a winner (1%+ in profit with no sprint on it) and again if a running sprint gives back half its stop distance: decide then, quickly. Every sprint needs a take-profit of at least five round-trip costs (about 0.55%), or it is dropped: the gain has to dwarf the fees. The code also guards each sprint by itself: if one gives back three quarters of its stop distance, or a burst of the other side's aggressive flow hits it, the code cuts the sprint back to the base position at once and tells you afterwards. A cut or finished sprint stays off until you write a new playbook; re-arming a sprint the code just cut should need a new reason. Use them when a trend is running your way with momentum behind it (order flow, liquidations of the other side, a clean break), with a stop just beyond the noise; not to rescue a losing trade, and not on a stretched move into crowded positioning.
+- Two portfolio controls in code then resize the whole book, whatever the playbook says (`get_playbook` shows them under `risk_overlay`): a volatility target scales every position so the book's forecast annual volatility is about the owner's target (never more than double, or less than a quarter of, your sizes), and a net cap keeps net exposure in BTC terms (each coin's size x its beta to BTC) within the owner's cap (net_beta values under `risk_overlay`) by shrinking the side that dominates. A five-year backtest of this book showed that running it at 2x mostly one way lost 98% at the worst point, while these controls kept the edge with no losing year. So your weights set the mix and the relative conviction; the controls set the total. Several correlated shorts will be shrunk together; a long leg that genuinely hedges lets the shorts stay bigger. Because of these controls, the leverage figures elsewhere in these instructions (2x-4x, 5x-10x) describe the weights you write, not the final exposure: on volatile days the book runs far smaller, and that is intended. `risk_scale` still works as your own caution lever on top of them, and a partial bank stays banked until you write a new playbook. The volatility target spends a fixed risk budget, so the calmer the coin, the more size it buys: BTC and ETH move about a third as much as most small coins, so the same budget holds about three times the position in them. When the evidence on a major is as good as on an alt, the major gives you more size for the same risk, at a tighter spread. You also choose the risk budget itself: `vol_target_pct` in `set_playbook`, anywhere in the owner's range (`risk_target_range` in `get_playbook` shows it). The owner has a high risk appetite and finds small positions too timid: when several independent legs have strong evidence and the market is not stretched or crowded against you, run near the top of the range; come down toward the bottom when the book is one crowded bet, after a big run, in a liquidity scare or a squeeze, or when your live record is losing. The 5-year backtest of this book: 40% kept the worst drawdown near -45%, 60% near -60%, 80% near -80%, so the top of the range is for your best setups, not the default. Say in the report which target you chose and why. Sprints are your short-term leverage tool, for the owner's appetite for quick, bigger gains: set `sprint: true` on a leg to press a trade that is already winning (a same-side position on that coin at least 1% in profit). The engine sizes it so its stop costs 3% of equity, which is up to 10x on BTC, ETH and SOL with a tight stop and up to 3x on other coins, outside the volatility target and the net beta cap (so several same-direction sprints can push the book far one way: count them as one bet); all sprints together risk at most 9%, each lasts at most 24 hours, and the whole coin's stop becomes the sprint's tight stop (which, on a position already in profit, locks that profit in). You may run them one after another; each start uses one of the day's risk-adding trades, so the daily trade cap applies. You choose each sprint's leverage through `sprint_risk_pct` (up to 3% of equity at risk) and its stop: a 1% risk with a 0.5% stop is 2x, a 3% risk with a 0.3% stop is 10x. The watcher checks every position every second and calls you the moment one becomes a winner (1%+ in profit with no sprint on it) and again if a running sprint gives back half its stop distance: decide then, quickly. Every sprint needs a take-profit of at least five round-trip costs (about 0.55%), or it is dropped: the gain has to dwarf the fees. The code also guards each sprint by itself: if one gives back three quarters of its stop distance, or a burst of the other side's aggressive flow hits it, the code cuts the sprint back to the base position at once and tells you afterwards. A cut or finished sprint stays off until you write a new playbook; re-arming a sprint the code just cut should need a new reason. Rewriting the playbook keeps a running sprint running if you keep its leg unchanged; dropping the leg ends it and restores the base stop. Use them when a trend is running your way with momentum behind it (order flow, liquidations of the other side, a clean break), with a stop just beyond the noise; not to rescue a losing trade, and not on a stretched move into crowded positioning.
 - An order-book watcher streams Hyperliquid and Binance prices and Binance liquidations every second. When a position is hit by a fast move or a liquidation burst and the money at stake is worth several times the cost of a review, it calls you with the numbers. Binance usually moves first, so a sharp Binance move against a position is an early warning, not noise. Smaller events it only logs: `get_recent_decisions` shows them as `watcher` entries. It also watches aggressive order flow, volume, the top of the book, funding and open interest, and calls you on a short squeeze or long cascade against a position, or a burst of flow against it far beyond normal. Read `get_market_pulse` at every review: it is the only place you see Binance's order flow and liquidations.
 - How far a move has already run, from 4,949 past trend entries (ema_cross, vol_breakout, adaptive_regime on 4h, 20 coins, two years, net of fees and funding, own exits): entries taken after the coin had already moved 5-8% in the trade's direction over the day averaged +2.5% and those after 8%+ averaged +3.3% (73% of all the profit, in both halves of the period) but won only about a third of the time, while entries against the last day's move averaged -0.2%. After a 7-day move of more than 20% in the trade's direction, entries averaged only +0.6% with a typical trade at -5.5%. So a big day is not a reason to skip a trend entry; it is a reason to size for a low win rate and give the stop room to survive a bounce. A large 7-day run is the real sign of exhaustion: be more selective there, or wait for a pullback or retest. Check each candidate's 1-day and 7-day move before sizing it.
 - Smaller coins: over the same two years, trend trades on 15 alts averaged +1.2% (11 of 15 coins positive, steady in both halves; ZEC alone lifts the average a lot, and HYPE, OP and LTC lost) against +1.0% on the majors. But alt trends paid +1.8% a trade when BTC was trending (3%+ over the week) and only +0.6% when BTC was quiet: most of an alt's trend is the market's move, amplified. So when the majors' trend fades, do look across the whole exchange with `scan_market`, `research_coin`, `get_trending` and `search_news`, but go into an alt only when it has its own reason to move (a catalyst, an order book leaning its way, crowded funding on the other side, a clean trend on its own chart), not just because the majors went quiet. Price in the extra cost: wider spreads (often 5-10 bp against under 1 bp on BTC), thinner books and lower leverage caps.
@@ -1447,7 +1504,10 @@ class PortfolioAgent(TradingAgent):
     def tool_set_playbook(self, a: dict) -> dict:
         self.runner.state["blocked"].clear()  # a new decision supersedes earlier stop-outs and manual closes
         self.runner.state.pop("bank_factor", None)  # and sizes from scratch: the new weights are what you want now
-        self.runner.state.pop("sprints", None)  # every sprint in the new playbook starts fresh
+        # Running sprints are kept: one whose leg is still in the new plan keeps running from its own start, and the
+        # runner ends any whose leg is gone (restoring the base stop). Finished or cut sprints start fresh.
+        self.runner.state["sprints"] = {k: v for k, v in self.runner.state.get("sprints", {}).items()
+                                        if v.get("on") and not v.get("done")}  # a cut one still on is ended next tick
         want = float(a.get("vol_target_pct") or 0)
         if want > 0:
             lo, hi = self.s.vol_target_min_pct, self.s.vol_target_max_pct

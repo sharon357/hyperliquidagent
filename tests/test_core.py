@@ -1506,7 +1506,9 @@ def test_sprint_presses_only_a_winning_trade_sized_by_its_stop(stack, monkeypatc
     winning = {"BTC": Position("BTC", 50.0, 100.0, 101.5)}  # +1.5%
     t = runner.targets(pb, positions=winning)["BTC"]
     assert t["sprint"] and t["fraction"] == pytest.approx(0.5 + 3.0 / 0.5)  # 3% of equity at a 0.5% stop = 6x on top
-    assert t["stop_loss_pct"] == 0.5  # the whole coin takes the tight stop
+    assert t["stop_loss_pct"] == 5.0  # not filled yet: the base keeps its own stop
+    runner.state["sprints"]["BTC|1h|y"]["confirmed"] = True  # (step() does this once the add fills)
+    assert runner.targets(pb, positions=winning)["BTC"]["stop_loss_pct"] == 0.5  # then the whole coin takes the tight stop
     runner.state["sprints"]["BTC|1h|y"]["since"] -= 25 * 3600  # 25 hours later
     assert not runner.targets(pb, positions=winning)["BTC"].get("sprint")  # the press has ended
 
@@ -1662,6 +1664,63 @@ def test_audit4_watcher_ignores_sprints_that_are_not_running(tmp_path):
     now = _feed(w, "hl", "BTC", [100.0] * 5 + [103.0])  # +3%: a winner, and no running sprint
     kinds = {e["kind"] for e in w.sprint_events(now)}
     assert kinds == {"winner"}
+
+
+def _live_sprint(stack, monkeypatch):
+    """Open a 1x base long at 100 with a 5% stop, then let a sprint start on it at 101.5."""
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    pb, signals = _sprint_book(s, monkeypatch, auto)
+    runner = auto.PortfolioRunner(s, ex)
+    data.prices["BTC"] = 100.0
+    runner.step(pb)
+    data.prices["BTC"] = 101.5
+    return s, data, broker, ex, runner, pb
+
+
+def test_audit5_a_running_sprint_dropped_from_the_plan_gives_back_the_base_stop(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex, runner, pb = _live_sprint(stack, monkeypatch)
+    runner.step(pb)
+    assert broker.get_protection("BTC")["stop_px"] > 100.4  # the sprint's tight stop is on
+    agent = auto.PortfolioAgent(s, ex, data, client=object(), runner=runner)
+    monkeypatch.setattr(auto, "load_scorecard", lambda s_: None)
+    agent.tool_set_playbook({"allocations": [], "risk_scale": 1.0, "rationale": "drop it"})  # (validation refuses x/y)
+    data.prices["BTC"] = 101.4
+    runner.step({"allocations": pb["allocations"][:1]})  # the base leg only
+    assert broker.get_protection("BTC")["stop_px"] < 99.0  # back to the base trade's own stop
+    assert runner.state["sprints"]["BTC|1h|y"]["done"] == "no longer in the playbook"
+
+
+def test_audit5_sprints_switched_off_mid_press_give_back_the_base_stop(stack, monkeypatch):
+    s, data, broker, ex, runner, pb = _live_sprint(stack, monkeypatch)
+    runner.step(pb)
+    s.sprint = False
+    data.prices["BTC"] = 101.4
+    runner.step(pb)
+    assert broker.get_protection("BTC")["stop_px"] < 99.0
+
+
+def test_audit5_an_unfilled_sprint_does_not_tighten_the_stop(stack, monkeypatch):
+    s, data, broker, ex, runner, pb = _live_sprint(stack, monkeypatch)
+    s.max_trades_per_day = 0  # the add is refused
+    runner.step(pb)
+    assert broker.get_protection("BTC")["stop_px"] < 99.0
+    assert "BTC|1h|y" not in runner.state.get("sprints", {})  # it may start later, when it can really fill
+
+
+def test_audit5_a_watcher_cut_gives_back_the_base_stop(stack, monkeypatch):
+    s, data, broker, ex, runner, pb = _live_sprint(stack, monkeypatch)
+    runner.step(pb)
+    runner.state["sprints"]["BTC|1h|y"]["cut"] = True
+    data.prices["BTC"] = 101.4
+    runner.step(pb)
+    assert broker.get_protection("BTC")["stop_px"] < 99.0
+    assert runner.state["sprints"]["BTC|1h|y"]["done"] == "cut by the watcher"
+    runner.step(pb)
+    assert broker.get_protection("BTC")["stop_px"] < 99.0  # and it stays off
 
 
 def test_ai_cost_uses_off_peak_prices():

@@ -516,7 +516,7 @@ class MarketWatcher:
                 continue
             side = 1 if pos.size > 0 else -1
             profit_pct = side * (px / pos.entry_px - 1) * 100
-            active = [k for k, v in sprints.items() if k.split("|")[0] == coin and v.get("on")]
+            active = [k for k, v in sprints.items() if k.split("|")[0] == coin and v.get("on") and not v.get("cut") and not v.get("done")]
             if not active:
                 if profit_pct >= self.s.sprint_min_profit_pct:
                     out.append({
@@ -558,7 +558,7 @@ class MarketWatcher:
                             f"{profit_pct:+.2f}% from entry. Decide now: hold the press, cut it, or close",
                 })
         for coin in list(self.sprint_best):
-            if not any(k.split("|")[0] == coin and v.get("on") for k, v in sprints.items()):
+            if not any(k.split("|")[0] == coin and v.get("on") and not v.get("cut") and not v.get("done") for k, v in sprints.items()):
                 self.sprint_best.pop(coin, None)
                 self.sprint_start.pop(coin, None)
         return out
@@ -583,7 +583,7 @@ class MarketWatcher:
                 elif pos and abs(target) < abs(pos.notional) and (target == 0 or (target > 0) == (pos.notional > 0)):
                     # Only ever smaller; no stop given, so the existing (tight) stop is kept on what is left.
                     res = self.pilot.executor.set_target(ev["coin"], target, source="watcher", reason=f"watcher: {ev['what']}")
-                    ok = res.get("status") == "executed"
+                    ok = res.get("status") in ("executed", "hold", "noop", "protection_updated")
                 else:
                     ok = True
                 self._positions_at = 0.0
@@ -702,7 +702,7 @@ class MarketWatcher:
                     self.log(f"watcher: {ev['what']}; worth a review but today's ${self.s.watch_budget_usd:.2f} budget is spent")
         try:
             st = self.pilot.runner.state
-            st["watcher"] = {"acted": self.acted, "spent": self.spent}
+            st["watcher"] = {**(st.get("watcher") or {}), "acted": self.acted, "spent": self.spent}
         except Exception:
             pass
         if done:
