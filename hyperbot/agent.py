@@ -9,6 +9,7 @@ the risk manager in risk.py.
 from __future__ import annotations
 
 import json
+import time
 from typing import Callable
 
 from openai import APIConnectionError, APIStatusError, AuthenticationError, OpenAI, RateLimitError
@@ -141,6 +142,27 @@ class AgentError(RuntimeError):
     pass
 
 
+# Which provider answered the last review ("claude", "openai" or "deepseek"). The watcher reads it: the owner counts
+# only DeepSeek's cost, so while another provider is answering, a review costs nothing against the AI budget.
+LAST_PROVIDER: dict = {"name": None}
+# Providers skipped until a time (epoch seconds) after they failed: a dead key or exhausted credit is not retried on
+# every review (6 hours), a transient error only briefly (10 minutes).
+PROVIDER_DOWN: dict = {}
+
+
+def _down_for(error: str) -> float:
+    e = error.lower()
+    fatal = ("credit", "balance", "billing", "invalid", "may not use", "permission", "quota", "insufficient")
+    return 6 * 3600.0 if any(w in e for w in fatal) else 600.0
+
+
+def review_is_paid(settings) -> bool:
+    """Whether the next review is expected to cost money (i.e. to run on DeepSeek)."""
+    if not (settings.anthropic_api_key or settings.openai_api_key):
+        return True
+    return LAST_PROVIDER.get("name") == "deepseek"
+
+
 class TradingAgent:
     # Subclasses (see auto.PortfolioAgent) swap these to give the model a different job.
     system_prompt = SYSTEM_PROMPT
@@ -161,10 +183,23 @@ class TradingAgent:
         self.executor = executor
         self.journal: Journal = executor.journal
         self.data = data or HLData()
+        # Providers in the order they are tried: (name, kind, client, model). A client passed in (tests, tools) is used
+        # alone, as the DeepSeek-compatible one.
+        self.providers: list[tuple] = []
         if client is None:
-            if not settings.llm_api_key:
-                raise AgentError("No LLM API key. Set DEEPSEEK_API_KEY (or HL_LLM_API_KEY) in .env.")
-            client = OpenAI(api_key=settings.llm_api_key, base_url=settings.llm_base_url, timeout=300, max_retries=3)
+            if settings.anthropic_api_key:
+                import anthropic
+
+                self.providers.append(("claude", "anthropic", anthropic.Anthropic(api_key=settings.anthropic_api_key, timeout=300, max_retries=2), settings.claude_model))
+            if settings.openai_api_key:
+                self.providers.append(("openai", "openai", OpenAI(api_key=settings.openai_api_key, timeout=300, max_retries=2), settings.openai_model))
+            if settings.llm_api_key:
+                client = OpenAI(api_key=settings.llm_api_key, base_url=settings.llm_base_url, timeout=300, max_retries=3)
+                self.providers.append(("deepseek", "openai", client, settings.agent_model))
+            if not self.providers:
+                raise AgentError("No LLM API key. Set ANTHROPIC_API_KEY, OPENAI_API_KEY or DEEPSEEK_API_KEY in .env.")
+        else:
+            self.providers.append(("deepseek", "openai", client, settings.agent_model))
         self.client = client
         self.on_event = on_event or (lambda kind, text: None)
 
@@ -262,42 +297,92 @@ class TradingAgent:
             return json.dumps({"error": f"{type(e).__name__}: {e}"}), True
 
     # ------------------------------------------------------------------ model
-    def _create(self, messages: list):
-        extra = {"reasoning_effort": self.s.agent_effort} if self.s.agent_effort else None
+    def _create(self, messages: list, provider: tuple | None = None):
+        name, _, client, model = provider or self.providers[-1]
+        kw: dict = {"model": model, "messages": messages, "tools": openai_tools(self.tool_defs)}
+        if name == "openai":
+            kw["max_completion_tokens"] = self.s.agent_max_tokens  # GPT-5 models take this, reasoning included
+            if self.s.openai_effort:
+                kw["reasoning_effort"] = self.s.openai_effort
+        else:
+            kw["max_tokens"] = self.s.agent_max_tokens  # includes the model's reasoning tokens
+            kw["extra_body"] = {"reasoning_effort": self.s.agent_effort} if self.s.agent_effort else None
         try:
-            return self.client.chat.completions.create(
-                model=self.s.agent_model,
-                messages=messages,
-                tools=openai_tools(self.tool_defs),
-                max_tokens=self.s.agent_max_tokens,  # includes the model's reasoning tokens
-                extra_body=extra,
-            )
+            return client.chat.completions.create(**kw)
         except AuthenticationError as e:
-            raise AgentError("The LLM API key is missing or invalid. Check DEEPSEEK_API_KEY.") from e
+            raise AgentError(f"The {name} API key is missing or invalid.") from e
         except RateLimitError as e:
-            raise AgentError(f"Rate limited (or out of balance) at the LLM API: {e}") from e
+            raise AgentError(f"Rate limited (or out of balance) at {name}: {e}") from e
         except APIStatusError as e:
-            raise AgentError(f"LLM API error {e.status_code}: {e}") from e
+            raise AgentError(f"{name} API error {e.status_code}: {e}") from e
         except APIConnectionError as e:
-            raise AgentError(f"Could not reach the LLM API at {self.s.llm_base_url}: {e}") from e
+            raise AgentError(f"Could not reach {name}: {e}") from e
 
-    def run_cycle(self) -> dict:
-        """One decision cycle. Returns the report, the actions taken and token usage."""
-        s = self.s
-        intro = (
-            f"Decision cycle at {utc_now():%Y-%m-%d %H:%M} UTC.\n"
-            f"Mode: {s.mode}{' (dry run: trade tools only simulate)' if self.executor.dry_run else ''}.\n"
-            f"Tradable coins: {', '.join(s.coins)}.\n"
-            f"{self.task}"
-        )
+    def _run_tool(self, name: str, args: dict, actions: list) -> tuple[str, bool]:
+        self.on_event("tool", f"{name} {json.dumps(args)}")
+        out, err = self.dispatch(name, args)
+        if name in self.action_tools:
+            actions.append({"tool": name, "input": args, "result": json.loads(out)})
+            self.on_event("action", out)
+        return out, err
+
+    def _loop_claude(self, provider: tuple, intro: str, actions: list, usage: dict) -> tuple[str, str]:
+        """One decision cycle on Claude (Anthropic SDK). Returns (report, stop_reason); raises AgentError on failure."""
+        import anthropic
+
+        _, _, client, model = provider
+        system = [{"type": "text", "text": self.system_prompt, "cache_control": {"type": "ephemeral"}}]  # tools + system cached
+        tools = [{"name": t["name"], "description": t["description"], "input_schema": t["input_schema"]} for t in self.tool_defs]
+        messages: list = [{"role": "user", "content": intro}]
+        for _ in range(self.s.agent_max_steps):
+            try:
+                with client.beta.messages.stream(
+                    model=model, max_tokens=self.s.agent_max_tokens, system=system, tools=tools, messages=messages,
+                    output_config={"effort": self.s.claude_effort},
+                    betas=["server-side-fallback-2026-07-01"], fallbacks="default",  # a policy decline is re-run, not lost
+                ) as stream:
+                    resp = stream.get_final_message()
+            except anthropic.AuthenticationError as e:
+                raise AgentError("the Claude API key is invalid") from e
+            except anthropic.PermissionDeniedError as e:
+                raise AgentError(f"the Claude API key may not use {model}") from e
+            except anthropic.RateLimitError as e:
+                raise AgentError(f"rate limited (or out of credit) at Claude: {e}") from e
+            except anthropic.APIStatusError as e:
+                raise AgentError(f"Claude API error {e.status_code}: {e}") from e
+            except anthropic.APIConnectionError as e:
+                raise AgentError(f"could not reach Claude: {e}") from e
+            except TypeError as e:
+                raise AgentError(f"Claude SDK rejected the request: {e}") from e
+            usage["calls"] += 1
+            u = resp.usage
+            usage["prompt_tokens"] += (u.input_tokens or 0) + (getattr(u, "cache_read_input_tokens", 0) or 0)
+            usage["cached_tokens"] += getattr(u, "cache_read_input_tokens", 0) or 0
+            usage["completion_tokens"] += u.output_tokens or 0
+            if resp.stop_reason == "refusal":
+                raise AgentError("Claude declined this review")
+            text = "\n".join(b.text for b in resp.content if b.type == "text").strip()
+            if text:
+                self.on_event("text", text)
+            calls = [b for b in resp.content if b.type == "tool_use"]
+            if not calls:
+                if resp.stop_reason == "max_tokens" and not text:
+                    return "(the model ran out of output tokens before finishing; raise HL_AGENT_MAX_TOKENS)", "length"
+                return text, "stop" if resp.stop_reason == "end_turn" else str(resp.stop_reason)
+            messages.append({"role": "assistant", "content": resp.content})  # thinking and tool_use blocks unchanged
+            results = []
+            for b in calls:
+                args = b.input if isinstance(b.input, dict) else {}
+                out, err = self._run_tool(b.name, args, actions)
+                results.append({"type": "tool_result", "tool_use_id": b.id, "content": out, "is_error": bool(err)})
+            messages.append({"role": "user", "content": results})
+        return "", "max_steps"
+
+    def _loop_openai(self, provider: tuple, intro: str, actions: list, usage: dict) -> tuple[str, str]:
+        """One decision cycle on an OpenAI-compatible API (OpenAI or DeepSeek). Returns (report, stop_reason)."""
         messages: list = [{"role": "system", "content": self.system_prompt}, {"role": "user", "content": intro}]
-        actions: list[dict] = []
-        usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "calls": 0}
-        report = ""
-        stop_reason = "max_steps"
-
-        for _ in range(s.agent_max_steps):
-            resp = self._create(messages)
+        for _ in range(self.s.agent_max_steps):
+            resp = self._create(messages, provider)
             usage["calls"] += 1
             if resp.usage:
                 usage["prompt_tokens"] += getattr(resp.usage, "prompt_tokens", 0) or 0
@@ -312,15 +397,12 @@ class TradingAgent:
             text = (msg.content or "").strip()
             if text:
                 self.on_event("text", text)
-
             calls = msg.tool_calls or []
             if not calls:
                 stop_reason = choice.finish_reason or "stop"
-                report = text
                 if stop_reason == "length" and not text:
-                    report = "(the model ran out of output tokens before finishing; raise HL_AGENT_MAX_TOKENS or lower HL_AGENT_EFFORT)"
-                break
-
+                    return "(the model ran out of output tokens before finishing; raise HL_AGENT_MAX_TOKENS or lower HL_AGENT_EFFORT)", stop_reason
+                return text, stop_reason
             assistant: dict = {
                 "role": "assistant",
                 "content": msg.content or "",
@@ -334,31 +416,70 @@ class TradingAgent:
             if reasoning:
                 assistant["reasoning_content"] = reasoning
             messages.append(assistant)
-
             for call in calls:
-                name = call.function.name
                 try:
                     args = json.loads(call.function.arguments or "{}")
                     if not isinstance(args, dict):
                         raise ValueError("arguments must be a JSON object")
                 except ValueError as e:
-                    out, args = json.dumps({"error": f"invalid tool arguments: {e}"}), {}
+                    out = json.dumps({"error": f"invalid tool arguments: {e}"})
                 else:
-                    self.on_event("tool", f"{name} {json.dumps(args)}")
-                    out, _ = self.dispatch(name, args)
-                    if name in self.action_tools:
-                        actions.append({"tool": name, "input": args, "result": json.loads(out)})
-                        self.on_event("action", out)
+                    out, _ = self._run_tool(call.function.name, args, actions)
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": out})
+        return "", "max_steps"
 
-        cost = AICostLedger(s).add(usage["prompt_tokens"], usage["cached_tokens"], usage["completion_tokens"], usage["calls"])
+    def run_cycle(self) -> dict:
+        """One decision cycle. Returns the report, the actions taken and token usage."""
+        s = self.s
+        intro = (
+            f"Decision cycle at {utc_now():%Y-%m-%d %H:%M} UTC.\n"
+            f"Mode: {s.mode}{' (dry run: trade tools only simulate)' if self.executor.dry_run else ''}.\n"
+            f"Tradable coins: {', '.join(s.coins)}.\n"
+            f"{self.task}"
+        )
+        actions: list[dict] = []
+        usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "calls": 0}
+        report, stop_reason, used, errors = "", "max_steps", None, []
+        now = time.time()
+        # A provider that recently failed is skipped, unless it is the last one left to try.
+        chain = [p for p in self.providers if PROVIDER_DOWN.get(p[0], 0.0) <= now] or self.providers[-1:]
+        for provider in chain:
+            name, kind = provider[0], provider[1]
+            note = ""
+            if errors:
+                done = "; ".join(f"{a['tool']} {json.dumps(a['input'])[:200]}" for a in actions) or "nothing"
+                note = (f"\n\n(Another model started this review and failed partway ({errors[-1][:200]}). Actions it "
+                        f"already took, now live: {done}. Read the account and playbook before acting again.)")
+            part = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "calls": 0}
+            try:
+                loop = self._loop_claude if kind == "anthropic" else self._loop_openai
+                report, stop_reason = loop(provider, intro + note, actions, part)
+            except AgentError as e:
+                errors.append(f"{name}: {e}")
+                if len(self.providers) > 1:
+                    PROVIDER_DOWN[name] = time.time() + _down_for(str(e))
+                self.on_event("text", f"({name} failed: {e}; trying the next AI provider)")
+                continue
+            PROVIDER_DOWN.pop(name, None)
+            used = name
+            usage = part
+            break
+        if used is None:
+            raise AgentError("every AI provider failed: " + " | ".join(errors))
+        LAST_PROVIDER["name"] = used
+        model = next(p[3] for p in self.providers if p[0] == used)
+
+        # Only DeepSeek is paid for out of the bot's AI budget; the owner treats Claude and OpenAI as free.
+        cost = AICostLedger(s).add(usage["prompt_tokens"], usage["cached_tokens"], usage["completion_tokens"], usage["calls"]) if used == "deepseek" else 0.0
         summary = {
             "cost_usd": round(cost, 5),
             "report": report or "(the cycle ended without a report)",
             "stop_reason": stop_reason,
             "actions": actions,
             "usage": usage,
-            "model": s.agent_model,
+            "model": model,
+            "provider": used,
+            "fallbacks": errors,
         }
         self.journal.write(
             self.journal_kind,

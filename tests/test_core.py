@@ -2799,16 +2799,125 @@ def test_copy_roster_shows_what_winners_hold_now(tmp_path):
     assert all(g["coin"] != "ETH" for g in r)  # ETH is 0.5% of that account: a token position, not a view
 
 
-def test_watcher_asks_for_a_copy_trade_when_none_is_on(tmp_path, monkeypatch):
+def test_watcher_asks_for_a_copy_trade_when_none_is_on_and_backs_off(tmp_path, monkeypatch):
     from hyperbot import auto
 
     w, journal = _watcher(tmp_path, {})
     monkeypatch.setattr(auto, "load_playbook", lambda s_: {"allocations": []})
     roster = [{"coin": "BTC", "side": "short", "holders": 3, "their_total_usd": 900_000, "best_wallet_to_follow": "0x" + "b" * 40}]
     w.pilot.runner.copy = types_ns(take_pending=lambda: [], roster=lambda limit=8: roster)
-    evs = w.copy_events(1_000_000.0)
-    assert evs and evs[0]["kind"] == "copy_roster" and "NO COPY TRADE IS ON" in evs[0]["what"]
-    assert w.copy_events(1_000_060.0) == []  # not again for 30 minutes
-    leg = {"coin": "BTC", "interval": "1h", "strategy": "copy_short", "params": {"wallet": "0x" + "b" * 40}}
+    t = 1_000_000.0
+    evs = w.copy_events(t)
+    assert evs and evs[0]["kind"] == "copy_roster" and "No copy trade is on" in evs[0]["what"] and evs[0]["at_stake_usd"] < 1
+    assert w.copy_events(t + 120) == []  # not again for 30 minutes
+    assert w.copy_events(t + 1860)  # 31 minutes: asked again (the manager found nothing the first time)
+    assert w.copy_events(t + 1860 + 1900) == []  # now it waits an hour
+    assert w.copy_events(t + 1860 + 3700)
+    # a copy leg that is written but flat does not count as live; one that is in does
+    wallet = "0x" + "b" * 40
+    leg = {"coin": "BTC", "interval": "1h", "strategy": "copy_short", "params": {"wallet": wallet}}
     monkeypatch.setattr(auto, "load_playbook", lambda s_: {"allocations": [leg]})
-    assert w.copy_events(1_000_000.0 + 3600) == []  # a copy leg is live: no nudge
+    w.pilot.runner.state["copy_legs"] = {f"{wallet}|BTC|-1": {"last": 0.0}}
+    assert w.copy_events(t + 20_000)
+    w.pilot.runner.state["copy_legs"] = {f"{wallet}|BTC|-1": {"last": -1.0}}
+    assert w.copy_events(t + 40_000) == []
+    assert w.copy_roster_wait == 30.0  # a copy is on: the back-off resets
+
+
+def test_audit3_a_copy_leg_that_never_got_in_is_retired(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    runner = auto.PortfolioRunner(s, ex)
+    leg = {"coin": "BTC", "interval": "1h", "strategy": "copy_long", "params": {"wallet": "0x" + "a" * 40}, "weight": 0.5, "stop_loss_pct": 5.0}
+    size = {"v": 0.0}
+    runner.copy = types_ns(size=lambda wallet, coin, side: size["v"])
+    clock = {"t": 1_000_000.0}
+    monkeypatch.setattr(auto.time, "time", lambda: clock["t"])
+    assert runner._signal(leg) == 0.0
+    clock["t"] += 1900
+    assert runner._signal(leg) == 0.0
+    size["v"] = 10.0  # the wallet opens hours later: we do not go in unreviewed
+    clock["t"] += 7200
+    assert runner._signal(leg) == 0.0
+
+
+def test_audit3_copy_skips_wallets_levered_past_the_limit(tmp_path):
+    scout, hl, w = _scout(tmp_path)
+    t = 1_000_000.0
+    hl.accounts[w] = (100_000, {})
+    scout.poll(t)
+    hl.accounts[w] = (101_000, {"BTC": 12_000.0})  # $1.2M on a $101k account: 12x
+    assert scout.poll(t + 3600) == []
+    assert scout.roster() == []
+
+
+def test_audit3_a_stop_out_is_not_lost_when_a_watcher_review_runs(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    seen = []
+    monkeypatch.setattr(pilot, "manage", lambda card, fresh, event=None, ask=None: seen.append(event))
+    monkeypatch.setattr(auto, "load_scorecard", lambda s_: {"generated": auto.utc_now().isoformat(), "rows": []})
+    monkeypatch.setattr(pilot.runner, "step", lambda pb: (setattr(pilot.runner, "review_requested", "the BTC long was closed on the exchange by its stop-loss") or []))
+    pilot.runner.watcher_event = "No copy trade is on"
+    pilot.last_review = time.time()
+    try:
+        pilot.tick()
+    except Exception:
+        pass
+    assert any(e and "stop-loss" in e and "No copy trade is on" in e for e in seen)
+
+
+def test_claude_first_and_deepseek_when_claude_fails(stack, monkeypatch):
+    from dataclasses import replace
+
+    from hyperbot import agent as agent_mod
+    from hyperbot.agent import AgentError, TradingAgent
+
+    s, data, broker, ex = stack
+    monkeypatch.setattr(agent_mod, "PROVIDER_DOWN", {})
+    deepseek = ScriptedClient([{"text": "DeepSeek report."}])
+    a = TradingAgent(s, ex, data, client=deepseek)
+    a.providers = [("claude", "anthropic", object(), "claude-opus-5-5"), ("deepseek", "openai", deepseek, "deepseek-v4-pro")]
+
+    def claude_ok(provider, intro, actions, usage):
+        usage.update(prompt_tokens=1000, completion_tokens=500, calls=1)
+        return "Claude report.", "stop"
+
+    monkeypatch.setattr(a, "_loop_claude", claude_ok)
+    out = a.run_cycle()
+    assert out["provider"] == "claude" and out["report"] == "Claude report." and out["cost_usd"] == 0.0  # Claude is free to the owner
+    assert agent_mod.LAST_PROVIDER["name"] == "claude" and not agent_mod.review_is_paid(replace(s, anthropic_api_key="x"))
+
+    def claude_broke(provider, intro, actions, usage):
+        raise AgentError("rate limited (or out of credit) at Claude: credit balance too low")
+
+    monkeypatch.setattr(a, "_loop_claude", claude_broke)
+    out = a.run_cycle()
+    assert out["provider"] == "deepseek" and out["report"] == "DeepSeek report." and out["cost_usd"] > 0
+    assert agent_mod.PROVIDER_DOWN["claude"] > time.time() + 5 * 3600  # out of credit: not retried for 6 hours
+    calls = {"n": 0}
+
+    def counting(provider, intro, actions, usage):
+        calls["n"] += 1
+        return "x", "stop"
+
+    monkeypatch.setattr(a, "_loop_claude", counting)
+    deepseek.turns.append({"text": "DeepSeek again."})
+    assert a.run_cycle()["provider"] == "deepseek" and calls["n"] == 0  # skipped while it is down
+    assert agent_mod.review_is_paid(replace(s, anthropic_api_key="x"))
+
+
+def test_every_provider_failing_is_an_error(stack, monkeypatch):
+    from hyperbot import agent as agent_mod
+    from hyperbot.agent import AgentError, TradingAgent
+
+    s, data, broker, ex = stack
+    monkeypatch.setattr(agent_mod, "PROVIDER_DOWN", {})
+    a = TradingAgent(s, ex, data, client=ScriptedClient([]))
+    a.providers = [("claude", "anthropic", object(), "m")]
+    monkeypatch.setattr(a, "_loop_claude", lambda *x: (_ for _ in ()).throw(AgentError("down")))
+    with pytest.raises(AgentError):
+        a.run_cycle()

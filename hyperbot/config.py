@@ -103,6 +103,7 @@ class Settings:
     copy_hot_min_day_roi: float = 0.02  # +2% today or more...
     copy_hot_min_day_pnl_usd: float = 10_000.0  # ...and at least this much made today
     copy_roster_every_min: float = 30.0  # while no copy leg is live, show the manager what winners hold this often
+    copy_max_wallet_leverage: float = 10.0  # skip wallets running more than this total leverage
     copy_min_account_usd: float = 50_000.0
     copy_min_month_pnl_usd: float = 10_000.0
     copy_max_month_turnover: float = 150.0  # a month's volume / account above this = a market maker, skipped
@@ -123,6 +124,14 @@ class Settings:
 
     # --- LLM agent (any OpenAI-compatible API; DeepSeek by default)
     llm_api_key: str = field(default="", repr=False)
+    # AI providers, tried in this order for every review: Claude, then OpenAI, then DeepSeek (llm_*). Only DeepSeek's
+    # cost is counted (the owner treats the others as free); any of them may be left unset.
+    anthropic_api_key: str = field(default="", repr=False)
+    claude_model: str = "claude-opus-5-5"
+    claude_effort: str = "high"  # low | medium | high | xhigh | max
+    openai_api_key: str = field(default="", repr=False)
+    openai_model: str = "gpt-5.5"
+    openai_effort: str = "high"  # minimal | low | medium | high
     llm_base_url: str = "https://api.deepseek.com"
     agent_model: str = "deepseek-v4-pro"
     agent_effort: str = "high"  # DeepSeek thinking effort: low | high | max ("" = do not send)
@@ -246,6 +255,7 @@ def load_settings(env_file: str | None = None) -> Settings:
         copy_hot_min_day_roi=_float("HL_COPY_HOT_MIN_DAY_ROI", d.copy_hot_min_day_roi),
         copy_hot_min_day_pnl_usd=_float("HL_COPY_HOT_MIN_DAY_PNL_USD", d.copy_hot_min_day_pnl_usd),
         copy_roster_every_min=max(_float("HL_COPY_ROSTER_EVERY_MIN", d.copy_roster_every_min), 0.0),
+        copy_max_wallet_leverage=max(_float("HL_COPY_MAX_WALLET_LEVERAGE", d.copy_max_wallet_leverage), 1.0),
         copy_min_account_usd=max(_float("HL_COPY_MIN_ACCOUNT_USD", d.copy_min_account_usd), 1000.0),
         copy_min_month_pnl_usd=max(_float("HL_COPY_MIN_MONTH_PNL_USD", d.copy_min_month_pnl_usd), 0.0),
         copy_max_month_turnover=max(_float("HL_COPY_MAX_MONTH_TURNOVER", d.copy_max_month_turnover), 1.0),
@@ -265,6 +275,12 @@ def load_settings(env_file: str | None = None) -> Settings:
         ai_sets_limits=_bool("HL_AI_SETS_LIMITS", d.ai_sets_limits),
         exposure_multiplier=_float("HL_EXPOSURE_MULTIPLIER", d.exposure_multiplier),
         llm_api_key=(os.getenv("HL_LLM_API_KEY") or os.getenv("DEEPSEEK_API_KEY") or "").strip(),
+        anthropic_api_key=(os.getenv("HL_ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_API_KEY") or "").strip(),
+        claude_model=(os.getenv("HL_CLAUDE_MODEL") or d.claude_model).strip(),
+        claude_effort=(os.getenv("HL_CLAUDE_EFFORT") or d.claude_effort).strip(),
+        openai_api_key=(os.getenv("HL_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip(),
+        openai_model=(os.getenv("HL_OPENAI_MODEL") or d.openai_model).strip(),
+        openai_effort=(os.getenv("HL_OPENAI_EFFORT") or d.openai_effort).strip(),
         llm_base_url=os.getenv("HL_LLM_BASE_URL", d.llm_base_url).strip() or d.llm_base_url,
         agent_model=os.getenv("HL_AGENT_MODEL", d.agent_model).strip() or d.agent_model,
         agent_effort=os.getenv("HL_AGENT_EFFORT", d.agent_effort).strip(),

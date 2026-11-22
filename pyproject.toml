@@ -16,6 +16,7 @@ dependencies = [
     "rich>=13.7",
     "python-dotenv>=1.0",
     "openai>=1.40",
+    "anthropic>=2.12",
     "hyperliquid-python-sdk>=0.10",
     "mcp>=1.2",
     "fastapi>=0.110",

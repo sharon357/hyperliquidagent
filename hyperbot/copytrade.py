@@ -78,9 +78,11 @@ def pick_leaders(rows: list[dict], s) -> list[dict]:
                "pnl_month_usd": round(pnl["month"]), "turnover_month": round(turnover, 1)}
         # Hot today: a big day in dollars and in percent, from real trading today (volume at least the account).
         day_turnover = _f(w["day"].get("vlm")) / acct if acct else 0.0
-        if (roi["day"] >= s.copy_hot_min_day_roi and pnl["day"] >= s.copy_hot_min_day_pnl_usd and roi["day"] <= 3.0
-                and day_turnover >= 1.0):
-            hot.append({**row, "pool": "hot_today", "score": roi["day"]})
+        # Ranked by dollars made today, not percent: the top of a percent ranking is the most levered gamblers
+        # (+40-80% days, often wiped out within hours). A day above +50% or a month below -50% is excluded.
+        if (s.copy_hot_min_day_roi <= roi["day"] <= 0.5 and pnl["day"] >= s.copy_hot_min_day_pnl_usd
+                and roi["month"] > -0.5 and day_turnover >= 1.0):
+            hot.append({**row, "pool": "hot_today", "score": pnl["day"]})
         if min(roi["day"], roi["week"], roi["month"], roi["allTime"]) <= 0 or pnl["month"] < s.copy_min_month_pnl_usd:
             continue
         all_vlm = _f(w["allTime"].get("vlm"))
@@ -121,6 +123,8 @@ class CopyScout:
         self.positions: dict[str, dict] = {}  # wallet -> {coin: {"side","sz","usd","entry","lev"}}
         self.seen_at: dict[str, float] = {}  # wallet -> when its positions were last read successfully
         self.values: dict[str, deque] = {}  # wallet -> (t, account value)
+        self.accounts: dict[str, float] = {}  # wallet -> live account value
+        self.gross: dict[str, float] = {}  # wallet -> live gross leverage (all positions / account)
         self.signalled: set[str] = set()  # wallet|coin|side positions that already gave a signal
         self.signals: list[dict] = []  # the ledger, newest last
         self.pending: list[dict] = []  # signals not yet handed to the watcher
@@ -209,6 +213,7 @@ class CopyScout:
                 usd = abs(szi) * _f(mids.get(coin) or p.get("entryPx"))
                 pos[coin] = {"side": "long" if szi > 0 else "short", "sz": abs(szi), "usd": round(usd), "entry": _f(p.get("entryPx")),
                              "lev": round(usd / acct, 2) if acct else None}
+            gross = sum(p["usd"] for p in pos.values()) / acct if acct else 0.0
             hist = self.values.setdefault(wallet, deque(maxlen=120))
             if acct > 0:
                 if hist and abs(acct / hist[-1][1] - 1) > 0.20:
@@ -218,6 +223,7 @@ class CopyScout:
             with self.lock:
                 before = self.positions.get(wallet)
                 self.positions[wallet], self.seen_at[wallet] = pos, now
+                self.accounts[wallet], self.gross[wallet] = acct, gross
                 # a position that is closed (or flipped) may signal again next time it is opened
                 self.signalled = {k for k in self.signalled if not k.startswith(wallet + "|")
                                   or pos.get(k.split("|")[1], {}).get("side") == k.split("|")[2]}
@@ -226,6 +232,8 @@ class CopyScout:
             hot = burst["60m"]
             if hot is None or hot < self.s.copy_min_burst_pct:
                 continue  # not winning over the last hour (or no clean hour of history yet)
+            if gross > self.s.copy_max_wallet_leverage:
+                continue  # a book this levered is a gamble one move from liquidation, not a view worth copying
             for coin, p in pos.items():
                 if coin not in coins or not mids.get(coin):
                     continue
@@ -303,15 +311,17 @@ class CopyScout:
         with self.lock:
             info = {x["wallet"]: x for x in self.leaders}
             positions = _copy.deepcopy(self.positions)
+            accounts, gross = dict(self.accounts), dict(self.gross)
         groups: dict[tuple, dict] = {}
         for wallet, ps in positions.items():
             lead = info.get(wallet)
-            if not lead:
-                continue
+            if not lead or gross.get(wallet, 0.0) > self.s.copy_max_wallet_leverage:
+                continue  # not a leader, or a book levered past the point where its positions are worth following
+            acct = accounts.get(wallet) or lead.get("account_usd") or 0.0
             for coin, p in ps.items():
                 if coin not in self.s.coins:
                     continue
-                share = p["usd"] / lead["account_usd"] * 100 if lead.get("account_usd") else 0.0
+                share = p["usd"] / acct * 100 if acct else 0.0
                 if share < self.s.copy_min_position_pct / 2:
                     continue  # a token position is not a view
                 g = groups.setdefault((coin, p["side"]), {"coin": coin, "side": p["side"], "holders": 0, "their_total_usd": 0, "wallets": []})
@@ -319,7 +329,7 @@ class CopyScout:
                 g["their_total_usd"] += p["usd"]
                 g["wallets"].append({"wallet": wallet, "pool": lead.get("pool"), "roi_day": lead.get("roi_day"), "pnl_day_usd": lead.get("pnl_day_usd"),
                                      "roi_month": lead.get("roi_month"), "position_usd": p["usd"], "share_of_account_pct": round(share, 1),
-                                     "leverage": p["lev"], "entry": p["entry"]})
+                                     "leverage": p["lev"], "wallet_gross_leverage": round(gross.get(wallet, 0.0), 1), "entry": p["entry"]})
         out = []
         for g in groups.values():
             g["wallets"].sort(key=lambda x: -(x.get("pnl_day_usd") or 0))

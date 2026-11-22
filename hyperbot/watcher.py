@@ -221,6 +221,8 @@ class MarketWatcher:
         self.last_logged: dict[tuple[str, str], tuple[float, float]] = {}
         self.copy_reviews: dict = {}
         self.copy_roster_at = 0.0
+        self.copy_roster_checked = 0.0
+        self.copy_roster_wait = float(settings.copy_roster_every_min)
         self.sprint_best: dict[str, float] = {}  # best price since each coin's sprint began
         self.sprint_start: dict[str, float] = {}
         try:
@@ -518,28 +520,40 @@ class MarketWatcher:
         """The owner wants copy trades on at all times: while no copy leg is live, show the manager what the watched
         winners hold right now (every `copy_roster_every_min` minutes), so it can put one on without waiting for a
         fresh opening."""
-        if self.s.copy_roster_every_min <= 0 or now - self.copy_roster_at < self.s.copy_roster_every_min * 60:
+        if self.s.copy_roster_every_min <= 0 or now - self.copy_roster_checked < 60:
             return None
+        self.copy_roster_checked = now  # look once a minute, not every second (it reads the playbook from disk)
         try:
             from .auto import load_playbook
 
-            done = self.pilot.runner.state.get("copy_legs", {})
+            legs = self.pilot.runner.state.get("copy_legs", {})
+            # Live = actually in a copy (its last signal is +-1), not merely written in the playbook while flat.
             live = [a for a in (load_playbook(self.s) or {}).get("allocations", []) if a.get("strategy") in ("copy_long", "copy_short")
-                    and not done.get(f"{(a.get('params') or {}).get('wallet', '')}|{a['coin']}|{1 if a['strategy'] == 'copy_long' else -1}", {}).get("done")]
+                    and abs(float(legs.get(f"{str((a.get('params') or {}).get('wallet', '')).lower()}|{a['coin']}|"
+                                           f"{1 if a['strategy'] == 'copy_long' else -1}", {}).get("last") or 0)) == 1.0]
         except Exception:
             return None
         if live:
+            self.copy_roster_wait = self.s.copy_roster_every_min  # a copy is on: the next gap starts short again
+            return None
+        if now - self.copy_roster_at < self.copy_roster_wait * 60:
             return None
         roster = scout.roster(limit=5)
         if not roster:
             return None  # the scout has not read the wallets yet, or they hold nothing on our coins
+        if self.copy_roster_at:
+            # Asked before and still nothing on: the manager found no candidate worth it. Ask less often
+            # (30 min, 1 h, 2 h, then every 4 h) instead of paying for the same answer every half hour.
+            self.copy_roster_wait = min(self.copy_roster_wait * 2, 240.0)
         self.copy_roster_at = now
         top = "; ".join(f"{g['coin']} {g['side']} ({g['holders']} winner(s), ${g['their_total_usd']:,.0f}, follow {g['best_wallet_to_follow']})" for g in roster)
         return {
-            "kind": "copy_roster", "coin": "COPY", "always_review": True, "at_stake_usd": round(0.02 * float(getattr(self, "_equity", 0.0) or 0.0), 2),
-            "what": f"NO COPY TRADE IS ON. The owner wants at least one copy position live at all times. What the watched winners "
-                    f"hold right now: {top}. Check the strongest with your own data (get_market_pulse for order flow and the "
-                    f"full roster, signals, news and sentiment) and put on 1-3 copy legs (copy_long/copy_short with copy_wallet)",
+            # A low stake so a real winner or sprint event leads any review it shares with this nudge.
+            "kind": "copy_roster", "coin": "COPY", "always_review": True, "at_stake_usd": 0.01,
+            "what": f"No copy trade is on, and the owner wants at least one copy position live whenever a candidate holds up. "
+                    f"What the watched winners hold right now: {top}. Check the strongest with your own data (get_market_pulse "
+                    f"for order flow and the full roster; research_coin; search_news / get_trending) and put on a copy leg "
+                    f"(copy_long/copy_short with copy_wallet) if one holds up; if none does, say why",
         }
 
     def live_price(self, coin: str, now: float) -> float | None:
@@ -703,7 +717,10 @@ class MarketWatcher:
             self.spent = {"day": day, "usd": 0.0}
         if self.acted["day"] != day:
             self.acted = {"day": day, "count": 0, "by_coin": {}}
-        cost = self.ledger.expected_cycle_cost()
+        from .agent import review_is_paid
+
+        # The owner counts only DeepSeek's cost: while Claude or OpenAI is answering, a review costs nothing here.
+        cost = self.ledger.expected_cycle_cost() if review_is_paid(self.s) else 0.0
         journal = self.pilot.executor.journal
         best, done = None, []
         act_at = self.s.watch_act_move_pct
@@ -744,7 +761,9 @@ class MarketWatcher:
                 worth = True
             else:
                 worth = not log_only and ev["at_stake_usd"] >= max(self.s.watch_value_ratio * cost, floor)
-            affordable = self.spent["usd"] + cost <= self.s.watch_budget_usd
+            # Copy reviews may not spend the last $1 of the day's budget: that is kept for winners and sprints.
+            reserve = 1.0 if ev["kind"] in ("copy_signal", "copy_roster") else 0.0
+            affordable = self.spent["usd"] + cost <= self.s.watch_budget_usd - reserve
             ev.update(review_cost_usd=round(cost, 4), worth_a_review=worth, within_budget=affordable)
             # Journal each event once per 10 minutes, or again as soon as it has grown 50%: a 0.7% move builds
             # through 0.3% first, and the smaller reading must not hide the larger one.
