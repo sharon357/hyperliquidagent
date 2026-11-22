@@ -98,7 +98,11 @@ class Settings:
     kill_switch: bool = True  # switch off a strategy whose live trades keep losing (HL_KILL_SWITCH)
     # Copy-trade scout: watch consistently winning wallets and hand their fresh openings to the manager.
     copy: bool = True
-    copy_leaders: int = 30  # wallets watched
+    copy_leaders: int = 20  # consistent winners watched
+    copy_hot_leaders: int = 15  # plus wallets winning big today, whatever their record (day traders on a run)
+    copy_hot_min_day_roi: float = 0.02  # +2% today or more...
+    copy_hot_min_day_pnl_usd: float = 10_000.0  # ...and at least this much made today
+    copy_roster_every_min: float = 30.0  # while no copy leg is live, show the manager what winners hold this often
     copy_min_account_usd: float = 50_000.0
     copy_min_month_pnl_usd: float = 10_000.0
     copy_max_month_turnover: float = 150.0  # a month's volume / account above this = a market maker, skipped
@@ -106,7 +110,7 @@ class Settings:
     copy_min_position_pct: float = 10.0  # an opening must be at least this share of the wallet's account
     copy_refresh_min: float = 360.0  # how often the leaderboard is re-read (each read peaks at ~300 MB)
     copy_poll_s: float = 60.0  # how often each watched wallet is read
-    copy_max_reviews_per_day: int = 20  # copy signals that may wake the manager per UTC day
+    copy_max_reviews_per_day: int = 0  # copy signals that may wake the manager per UTC day (0 = no cap)
     kill_min_trades: int = 15  # closed live trades needed before it can trigger
     kill_lookback_days: float = 14.0  # live record it judges
     kill_days: float = 7.0  # how long the strategy stays off
@@ -237,7 +241,11 @@ def load_settings(env_file: str | None = None) -> Settings:
         bank_daily_reset=_bool("HL_BANK_DAILY_RESET", d.bank_daily_reset),
         kill_switch=_bool("HL_KILL_SWITCH", d.kill_switch),
         copy=_bool("HL_COPY", d.copy),
-        copy_leaders=min(max(_int("HL_COPY_LEADERS", d.copy_leaders), 1), 100),
+        copy_leaders=min(max(_int("HL_COPY_LEADERS", d.copy_leaders), 0), 100),
+        copy_hot_leaders=min(max(_int("HL_COPY_HOT_LEADERS", d.copy_hot_leaders), 0), 100),
+        copy_hot_min_day_roi=_float("HL_COPY_HOT_MIN_DAY_ROI", d.copy_hot_min_day_roi),
+        copy_hot_min_day_pnl_usd=_float("HL_COPY_HOT_MIN_DAY_PNL_USD", d.copy_hot_min_day_pnl_usd),
+        copy_roster_every_min=max(_float("HL_COPY_ROSTER_EVERY_MIN", d.copy_roster_every_min), 0.0),
         copy_min_account_usd=max(_float("HL_COPY_MIN_ACCOUNT_USD", d.copy_min_account_usd), 1000.0),
         copy_min_month_pnl_usd=max(_float("HL_COPY_MIN_MONTH_PNL_USD", d.copy_min_month_pnl_usd), 0.0),
         copy_max_month_turnover=max(_float("HL_COPY_MAX_MONTH_TURNOVER", d.copy_max_month_turnover), 1.0),

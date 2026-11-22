@@ -2479,10 +2479,10 @@ def test_day_sleeve_stops_for_the_day_at_its_target_and_at_its_loss_limit(stack,
 
 
 # ------------------------------------------------------------------ copy trading
-def _lb_row(addr, acct, day, week, month, allt, month_pnl, month_vlm, all_vlm=None):
+def _lb_row(addr, acct, day, week, month, allt, month_pnl, month_vlm, all_vlm=None, day_pnl=0.0, day_vlm=0.0):
     w = lambda roi, pnl=0.0, vlm=0.0: {"roi": str(roi), "pnl": str(pnl), "vlm": str(vlm)}
     return {"ethAddress": addr, "accountValue": str(acct), "windowPerformances": [
-        ["day", w(day)], ["week", w(week)], ["month", w(month, month_pnl, month_vlm)],
+        ["day", w(day, day_pnl, day_vlm)], ["week", w(week)], ["month", w(month, month_pnl, month_vlm)],
         ["allTime", w(allt, 0.0, 3 * month_vlm if all_vlm is None else all_vlm)]]}
 
 
@@ -2714,12 +2714,12 @@ def test_a_finished_copy_leg_is_not_re_armed_by_an_unrelated_rewrite(stack, monk
 
 
 def test_watcher_wakes_the_manager_on_a_copy_signal_within_a_daily_cap(tmp_path):
-    w, journal = _watcher(tmp_path, {}, copy_max_reviews_per_day=1)
+    w, journal = _watcher(tmp_path, {}, copy_max_reviews_per_day=1, copy_roster_every_min=0)
     sig = {"id": "x", "wallet": "0x" + "a" * 40, "coin": "BTC", "side": "long", "px": 100.0, "their_usd": 20000, "their_leverage": 2.0,
            "action": "opened", "burst_pct": {"60m": 1.2}, "other_leaders_on_this_side": 2,
            "track": {"account_usd": 100000, "roi_day": 0.02, "roi_week": 0.05, "roi_month": 0.2}}
     queue = [dict(sig), dict(sig, id="y", coin="ETH")]
-    w.pilot.runner.copy = types_ns(take_pending=lambda: [queue.pop(0) for _ in range(len(queue))])
+    w.pilot.runner.copy = types_ns(take_pending=lambda: [queue.pop(0) for _ in range(len(queue))], roster=lambda limit=8: [])
     evs = w.copy_events(1_000_000.0)
     assert len(evs) == 1 and evs[0]["kind"] == "copy_signal" and "2 other watched winner(s)" in evs[0]["what"]
     queue.append(dict(sig, id="z"))
@@ -2770,3 +2770,45 @@ def test_audit2_a_preview_does_not_change_copy_legs(stack):
     assert not runner.state.get("copy_legs")
     runner.targets({"allocations": [leg]}, positions={})
     assert runner.state["copy_legs"]["0x" + "a" * 40 + "|BTC|1"]["peak"] == 10.0
+
+
+def test_copy_also_watches_day_traders_winning_big_today(tmp_path):
+    from hyperbot.copytrade import pick_leaders
+
+    s = Settings(state_dir=tmp_path, data_dir=tmp_path)
+    a = _addr
+    rows = [
+        _lb_row(a(1), 200_000, 0.08, -0.20, -0.10, -0.3, -20_000, 2_000_000, day_pnl=16_000, day_vlm=600_000),  # a big day, bad month
+        _lb_row(a(2), 200_000, 0.08, -0.20, -0.10, -0.3, -20_000, 2_000_000, day_pnl=16_000, day_vlm=50_000),  # "won" without trading today
+        _lb_row(a(3), 5_000_000, 0.03, 0.01, 0.02, 0.05, 100_000, 5_000_000_000, day_pnl=150_000, day_vlm=9e9),  # market maker
+        _lb_row(a(4), 200_000, 0.005, 0.05, 0.2, 1.0, 40_000, 2_000_000, day_pnl=1_000, day_vlm=300_000),  # consistent
+    ]
+    got = {x["wallet"]: x["pool"] for x in pick_leaders(rows, s)}
+    assert got == {a(1): "hot_today", a(4): "consistent"}
+
+
+def test_copy_roster_shows_what_winners_hold_now(tmp_path):
+    scout, hl, w = _scout(tmp_path)
+    w2 = "0x" + "b" * 40
+    scout.leaders.append({**scout.leaders[0], "wallet": w2, "pnl_day_usd": 50_000})
+    hl.accounts[w] = (100_000, {"BTC": -300.0})
+    hl.accounts[w2] = (100_000, {"BTC": -200.0, "ETH": 50.0})
+    scout.poll(1_000_000.0)
+    r = scout.roster()
+    assert r[0]["coin"] == "BTC" and r[0]["side"] == "short" and r[0]["holders"] == 2 and r[0]["best_wallet_to_follow"] == w2
+    assert all(g["coin"] != "ETH" for g in r)  # ETH is 0.5% of that account: a token position, not a view
+
+
+def test_watcher_asks_for_a_copy_trade_when_none_is_on(tmp_path, monkeypatch):
+    from hyperbot import auto
+
+    w, journal = _watcher(tmp_path, {})
+    monkeypatch.setattr(auto, "load_playbook", lambda s_: {"allocations": []})
+    roster = [{"coin": "BTC", "side": "short", "holders": 3, "their_total_usd": 900_000, "best_wallet_to_follow": "0x" + "b" * 40}]
+    w.pilot.runner.copy = types_ns(take_pending=lambda: [], roster=lambda limit=8: roster)
+    evs = w.copy_events(1_000_000.0)
+    assert evs and evs[0]["kind"] == "copy_roster" and "NO COPY TRADE IS ON" in evs[0]["what"]
+    assert w.copy_events(1_000_060.0) == []  # not again for 30 minutes
+    leg = {"coin": "BTC", "interval": "1h", "strategy": "copy_short", "params": {"wallet": "0x" + "b" * 40}}
+    monkeypatch.setattr(auto, "load_playbook", lambda s_: {"allocations": [leg]})
+    assert w.copy_events(1_000_000.0 + 3600) == []  # a copy leg is live: no nudge

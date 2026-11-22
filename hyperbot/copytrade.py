@@ -52,8 +52,14 @@ def _f(x, default=0.0) -> float:
 
 
 def pick_leaders(rows: list[dict], s) -> list[dict]:
-    """The wallets worth watching, best first. Pure function of the leaderboard rows (tested)."""
-    out = []
+    """The wallets worth watching. Two pools, merged (pure function of the leaderboard rows, tested):
+
+    - "consistent": positive day, week, month and all time, a month+ of history, real trading, no hot streak;
+    - "hot_today": winning big today (`copy_hot_min_day_roi` and `copy_hot_min_day_pnl_usd`) whatever their
+      record, as long as they really traded today and are not a market maker. The owner wants these too: day
+      traders on a run. Whether their coin is worth holding is the manager's call, on its own data.
+    """
+    consistent, hot = [], []
     for r in rows:
         addr = str(r.get("ethAddress") or "").lower()
         acct = _f(r.get("accountValue"))
@@ -64,24 +70,35 @@ def pick_leaders(rows: list[dict], s) -> list[dict]:
             continue
         roi = {k: _f(w[k].get("roi")) for k in w}
         pnl = {k: _f(w[k].get("pnl")) for k in w}
-        if min(roi["day"], roi["week"], roi["month"], roi["allTime"]) <= 0 or pnl["month"] < s.copy_min_month_pnl_usd:
-            continue
         turnover = _f(w["month"].get("vlm")) / acct if acct else 1e9
-        all_vlm = _f(w["allTime"].get("vlm"))
         if turnover > s.copy_max_month_turnover:
             continue  # a market maker or a high-frequency book: its positions are inventory, not views
+        row = {"wallet": addr, "account_usd": round(acct), "roi_day": round(roi["day"], 4), "roi_week": round(roi["week"], 4),
+               "roi_month": round(roi["month"], 4), "roi_all": round(roi["allTime"], 4), "pnl_day_usd": round(pnl["day"]),
+               "pnl_month_usd": round(pnl["month"]), "turnover_month": round(turnover, 1)}
+        # Hot today: a big day in dollars and in percent, from real trading today (volume at least the account).
+        day_turnover = _f(w["day"].get("vlm")) / acct if acct else 0.0
+        if (roi["day"] >= s.copy_hot_min_day_roi and pnl["day"] >= s.copy_hot_min_day_pnl_usd and roi["day"] <= 3.0
+                and day_turnover >= 1.0):
+            hot.append({**row, "pool": "hot_today", "score": roi["day"]})
+        if min(roi["day"], roi["week"], roi["month"], roi["allTime"]) <= 0 or pnl["month"] < s.copy_min_month_pnl_usd:
+            continue
+        all_vlm = _f(w["allTime"].get("vlm"))
         if turnover < 2.0:
             continue  # no real trading: the "return" comes from deposits, transfers or a vault
         if roi["week"] > 1.0 or roi["month"] > 3.0:
             continue  # +100% a week / +300% a month is a hot streak (or ROI distorted by deposits), not consistency
         if all_vlm <= 1.2 * _f(w["month"].get("vlm")) or abs(roi["allTime"] - roi["month"]) < 1e-9:
             continue  # less than about a month of history: there is no record to be consistent over
-        score = min(roi["week"], roi["month"] / 4) + 0.25 * roi["day"]
-        out.append({"wallet": addr, "account_usd": round(acct), "roi_day": round(roi["day"], 4), "roi_week": round(roi["week"], 4),
-                    "roi_month": round(roi["month"], 4), "roi_all": round(roi["allTime"], 4), "pnl_month_usd": round(pnl["month"]),
-                    "turnover_month": round(turnover, 1), "score": score})
-    out.sort(key=lambda x: -x["score"])
-    return out[: s.copy_leaders]
+        consistent.append({**row, "pool": "consistent", "score": min(roi["week"], roi["month"] / 4) + 0.25 * roi["day"]})
+    consistent.sort(key=lambda x: -x["score"])
+    hot.sort(key=lambda x: -x["score"])
+    out, seen = [], set()
+    for x in consistent[: s.copy_leaders] + hot[: s.copy_hot_leaders]:
+        if x["wallet"] not in seen:
+            seen.add(x["wallet"])
+            out.append(x)
+    return out
 
 
 def score_signal(sig: dict, px_now: float, round_trip_pct: float) -> float:
@@ -146,7 +163,8 @@ class CopyScout:
         del rows, r
         with self.lock:
             self.leaders, self.leaders_at = leaders, time.time()
-        self.log(f"copy: watching {len(leaders)} consistent winners from the leaderboard")
+        hot = sum(1 for x in leaders if x.get("pool") == "hot_today")
+        self.log(f"copy: watching {len(leaders) - hot} consistent winners and {hot} wallets winning big today")
 
     def watched(self) -> list[str]:
         """The leaders plus any wallet a copy leg in the playbook follows (kept even if it drops off the list)."""
@@ -278,6 +296,39 @@ class CopyScout:
         out["note"] = "scores assume a fill at our mid when the signal was seen: real copies fill a little later and worse"
         return out
 
+    def roster(self, limit: int = 8) -> list[dict]:
+        """What the watched winners hold right now on our coins, strongest first: per coin and side, how many hold
+        it, their combined size, and the best wallet to follow (the one having the best day, with a real position).
+        This is what lets copying start at once, without waiting for a fresh opening."""
+        with self.lock:
+            info = {x["wallet"]: x for x in self.leaders}
+            positions = _copy.deepcopy(self.positions)
+        groups: dict[tuple, dict] = {}
+        for wallet, ps in positions.items():
+            lead = info.get(wallet)
+            if not lead:
+                continue
+            for coin, p in ps.items():
+                if coin not in self.s.coins:
+                    continue
+                share = p["usd"] / lead["account_usd"] * 100 if lead.get("account_usd") else 0.0
+                if share < self.s.copy_min_position_pct / 2:
+                    continue  # a token position is not a view
+                g = groups.setdefault((coin, p["side"]), {"coin": coin, "side": p["side"], "holders": 0, "their_total_usd": 0, "wallets": []})
+                g["holders"] += 1
+                g["their_total_usd"] += p["usd"]
+                g["wallets"].append({"wallet": wallet, "pool": lead.get("pool"), "roi_day": lead.get("roi_day"), "pnl_day_usd": lead.get("pnl_day_usd"),
+                                     "roi_month": lead.get("roi_month"), "position_usd": p["usd"], "share_of_account_pct": round(share, 1),
+                                     "leverage": p["lev"], "entry": p["entry"]})
+        out = []
+        for g in groups.values():
+            g["wallets"].sort(key=lambda x: -(x.get("pnl_day_usd") or 0))
+            g["best_wallet_to_follow"] = g["wallets"][0]["wallet"]
+            g["wallets"] = g["wallets"][:4]
+            out.append(g)
+        out.sort(key=lambda g: (-g["holders"], -g["their_total_usd"]))
+        return out[:limit]
+
     def take_pending(self) -> list[dict]:
         with self.lock:
             out, self.pending = self.pending, []
@@ -290,7 +341,7 @@ class CopyScout:
             leaders = _copy.deepcopy(self.leaders[:10])
             stale = sorted(w for w, t in self.seen_at.items() if now - t > max(5 * self.s.copy_poll_s, 300))
             watched = len(self.leaders)
-        return {"leaders_watched": watched, "top_leaders": leaders, "recent_signals": recent,
+        return {"leaders_watched": watched, "top_leaders": leaders, "roster_now": self.roster(), "recent_signals": recent,
                 "ledger": self.ledger(), "stale_wallets": stale[:10],
                 "note": "a signal = a consistently winning wallet that is also up in the last hour opening (or adding 25%+ to) a "
                         "position on one of our coins; ledger = what copying every signal at our mid would have made after a "

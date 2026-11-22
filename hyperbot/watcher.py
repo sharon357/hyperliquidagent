@@ -220,6 +220,7 @@ class MarketWatcher:
         self.last_event: dict[tuple[str, str], float] = {}  # (coin, kind) -> when it last caused an action or a review
         self.last_logged: dict[tuple[str, str], tuple[float, float]] = {}
         self.copy_reviews: dict = {}
+        self.copy_roster_at = 0.0
         self.sprint_best: dict[str, float] = {}  # best price since each coin's sprint began
         self.sprint_start: dict[str, float] = {}
         try:
@@ -491,8 +492,12 @@ class MarketWatcher:
         if self.copy_reviews.get("day") != day:
             self.copy_reviews = {"day": day, "count": 0}
         out = []
+        cap = self.s.copy_max_reviews_per_day  # 0 = no cap (the owner's choice); the watcher's AI budget still applies
+        roster_ev = self._copy_roster_event(scout, now)
+        if roster_ev:
+            out.append(roster_ev)
         for sig in scout.take_pending():
-            if self.copy_reviews["count"] >= self.s.copy_max_reviews_per_day:
+            if cap and self.copy_reviews["count"] >= cap:
                 break  # still in the ledger; just not worth more reviews today
             self.copy_reviews["count"] += 1
             t = sig["track"]
@@ -508,6 +513,34 @@ class MarketWatcher:
                         f"and check the copy ledger in get_market_pulse first",
             })
         return out
+
+    def _copy_roster_event(self, scout, now: float) -> dict | None:
+        """The owner wants copy trades on at all times: while no copy leg is live, show the manager what the watched
+        winners hold right now (every `copy_roster_every_min` minutes), so it can put one on without waiting for a
+        fresh opening."""
+        if self.s.copy_roster_every_min <= 0 or now - self.copy_roster_at < self.s.copy_roster_every_min * 60:
+            return None
+        try:
+            from .auto import load_playbook
+
+            done = self.pilot.runner.state.get("copy_legs", {})
+            live = [a for a in (load_playbook(self.s) or {}).get("allocations", []) if a.get("strategy") in ("copy_long", "copy_short")
+                    and not done.get(f"{(a.get('params') or {}).get('wallet', '')}|{a['coin']}|{1 if a['strategy'] == 'copy_long' else -1}", {}).get("done")]
+        except Exception:
+            return None
+        if live:
+            return None
+        roster = scout.roster(limit=5)
+        if not roster:
+            return None  # the scout has not read the wallets yet, or they hold nothing on our coins
+        self.copy_roster_at = now
+        top = "; ".join(f"{g['coin']} {g['side']} ({g['holders']} winner(s), ${g['their_total_usd']:,.0f}, follow {g['best_wallet_to_follow']})" for g in roster)
+        return {
+            "kind": "copy_roster", "coin": "COPY", "always_review": True, "at_stake_usd": round(0.02 * float(getattr(self, "_equity", 0.0) or 0.0), 2),
+            "what": f"NO COPY TRADE IS ON. The owner wants at least one copy position live at all times. What the watched winners "
+                    f"hold right now: {top}. Check the strongest with your own data (get_market_pulse for order flow and the "
+                    f"full roster, signals, news and sentiment) and put on 1-3 copy legs (copy_long/copy_short with copy_wallet)",
+        }
 
     def live_price(self, coin: str, now: float) -> float | None:
         for venue in ("hl", "bn"):
