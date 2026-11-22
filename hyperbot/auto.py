@@ -744,6 +744,29 @@ class PortfolioRunner:
             t.setdefault("sprint_keys", []).append(key)
             t["sprint_confirmed"] = bool(state.get(key, {}).get("confirmed"))
 
+    def _update_risk_boost(self, acct) -> None:
+        """Earned risk: on while the open book is at least `risk_boost_on_profit_pct` of equity in profit and the
+        account is less than `risk_boost_max_drawdown_pct` below its peak; off as soon as the open book is not in
+        profit or the drawdown is deeper. In between it keeps its last state (no flapping around zero)."""
+        s = self.s
+        if not s.risk_boost or acct.equity <= 0:
+            self.state.pop("risk_boost", None)
+            return
+        open_pct = sum(p.unrealized_pnl for p in acct.positions.values()) / acct.equity * 100
+        try:
+            dd = float(self.executor.risk.status(acct.equity).get("drawdown_pct") or 0.0)
+        except Exception:
+            dd = 100.0  # unknown: do not boost
+        st = self.state.get("risk_boost", {"on": False})
+        on = bool(st.get("on"))
+        if dd >= s.risk_boost_max_drawdown_pct or open_pct < 0:
+            on = False
+        elif open_pct >= s.risk_boost_on_profit_pct:
+            on = True
+        if on != bool(st.get("on")):
+            self.executor.journal.write("risk_boost", on=on, open_profit_pct=round(open_pct, 2), drawdown_pct=round(dd, 2))
+        self.state["risk_boost"] = {"on": on, "open_profit_pct": round(open_pct, 2), "drawdown_pct": round(dd, 2)}
+
     def vol_target_pct(self) -> float:
         """The volatility target in force: the manager's choice inside the owner's range, else the owner's default."""
         s = self.s
@@ -789,12 +812,16 @@ class PortfolioRunner:
         weights = dict(base)
         info: dict = {}
         cov = beta = None
-        if weights and (self.vol_target_pct() > 0 or s.net_beta_cap > 0):
+        boost = bool(s.risk_boost and self.state.get("risk_boost", {}).get("on"))
+        beta_cap = max(s.net_beta_cap, s.risk_boost_net_beta_cap) if boost and s.net_beta_cap > 0 else s.net_beta_cap
+        if weights and (self.vol_target_pct() > 0 or beta_cap > 0):
             try:
                 cov, beta = self._risk_inputs(list(weights))
             except Exception:
                 cov = beta = None
         target = self.vol_target_pct()
+        if boost and target > 0:
+            target = max(target, s.risk_boost_vol_target_pct)  # earned risk: the book is paying
         if cov is not None and target > 0:
             scale, vol = overlay.vol_scale(weights, cov, target / 100, s.vol_scale_max, self.state.get("vol_scale"), s.vol_scale_min)
             if commit:
@@ -802,9 +829,13 @@ class PortfolioRunner:
             weights = {c: w * scale for c, w in weights.items()}
             info.update(forecast_vol_pct=round(vol * 100, 1), vol_scale=round(scale, 3), vol_target_pct=target)
         weights = {c: w * factor * float(bank.get(c, 1.0)) for c, w in weights.items()}
-        if cov is not None and s.net_beta_cap > 0:
-            weights, before, after = overlay.cap_net_beta(weights, beta, s.net_beta_cap)
-            info.update(net_beta_before=round(before, 3), net_beta_after=round(after, 3), net_beta_capped=abs(before) > s.net_beta_cap)
+        if cov is not None and beta_cap > 0:
+            weights, before, after = overlay.cap_net_beta(weights, beta, beta_cap)
+            info.update(net_beta_before=round(before, 3), net_beta_after=round(after, 3), net_beta_capped=abs(before) > beta_cap,
+                        net_beta_cap=beta_cap)
+        if s.risk_boost:
+            info["risk_boost"] = "on: the open book is in profit, so the wider limits apply" if boost else \
+                f"off: switches on while the open book is {s.risk_boost_on_profit_pct:g}%+ of equity in profit and drawdown is under {s.risk_boost_max_drawdown_pct:g}%"
         if commit and info:
             self.state["overlay"] = {**info, "risk_scale": round(factor, 3), "time": utc_now().isoformat(timespec="seconds")}
         for c, t in out.items():
@@ -906,6 +937,7 @@ class PortfolioRunner:
         if track_day:
             self._mark_day_sleeve(mids)  # before the targets, so a target or stop hit now takes effect now
         acct = self.executor.account()
+        self._update_risk_boost(acct)
         targets = self.targets(playbook, positions=acct.positions)
         if track_day:
             self._record_day_sleeve(targets, mids)
@@ -1005,6 +1037,8 @@ The owner has also said plainly that the leverage used so far, roughly 2x to 4x 
 Be decisive. Do not pad a decision with reasons to be smaller, do not treat an extreme sentiment reading as grounds to shrink a position the evidence supports (it is one input, already reflected in price), and do not cut a position's size merely because the account is small. If you find yourself listing risks without a specific, likely scenario attached, that is caution for its own sake: drop it and size the trade.
 
 There is no preferred market. BTC, ETH and SOL are in the scorecard because they are the most liquid, not because they are the right answer, and for a small account chasing growth they often are not: their daily ranges are small. Compare candidates on what they can earn for this account: expected move (`coin_daily_vol_pct`, `atr_pct`, recent returns), strength of evidence (`psr`, `dsr`, folds), and whether the minimum order lets you hold a meaningful position. Pick a major only when it wins on those terms.
+
+Earned risk: while the open book is at least 0.5% of equity in profit and the account is under 20% below its peak, the engine widens the volatility target to 150% and the net beta cap to 2.0 by itself (shown as `risk_boost` in the overlay report in `get_playbook`), and narrows them again as soon as the open book is not in profit. So a winning, trending book is allowed to grow; a losing one is not.
 
 Ways to take risk intelligently, all available to you:
 - Copy trades. The owner wants at least one copy-traded position on at all times, and more when the evidence is good. The code watches two groups of Hyperliquid wallets and reads their positions every minute: consistent winners (up over the day, week, month and all time) and wallets winning big today whatever their record (day traders on a run; market makers excluded). You are called (a) with a copy signal when one that is also up over the last hour opens or adds to a position on one of our coins, and (b) with the roster of what the winners hold right now whenever no copy leg is live. `get_market_pulse` shows the roster, the recent signals and the ledger, which scores every signal after 15 minutes, 1 hour and 4 hours net of costs. A winner's position is a lead, not a reason: check the coin yourself before copying (order flow and book in `get_market_pulse`, trend and signals with `research_coin`, news and sentiment with `search_news` and `get_trending`, how many winners agree, and whether their leverage is sane) and copy the ones that hold up; when none of the candidates does, say why and wait for the next. Copy with an allocation `copy_long` / `copy_short` on interval 1h with `copy_wallet` set to the address and a stop of your own; it holds while that wallet holds, never enters while the wallet is flat or on the other side, and exits once the wallet closes, flips or cuts below 30% of its largest size. A copy leg is one-shot: once it has exited it stays out while it is in the playbook, so drop finished copy legs (to copy the same wallet and coin again, drop it in one rewrite and add it back in a later one). Size a copy like a real bet, not a token one, and when a copy turns into a winner, press it with a sprint like any other. The playbook holds at most 8 allocations and keeps the first 8: to make room for a copy, decide which existing leg to drop and list the legs you keep first. Let the ledger tell you over time how hard to lean on copying. The kill switch watches copy legs like every other strategy. This section applies only while `get_market_pulse` shows `copy_trading`.

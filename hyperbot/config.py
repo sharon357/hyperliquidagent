@@ -83,6 +83,13 @@ class Settings:
     vol_scale_max: float = 2.0  # never grow the playbook's sizes by more than this
     vol_scale_min: float = 0.25  # and never shrink them below this share (very volatile books need more than halving)
     net_beta_cap: float = 1.0  # most net exposure in BTC terms, as a multiple of equity (0 = off)
+    # Earned risk (the manager's own proposal): while the open book is in profit and the account is not deep in
+    # drawdown, the volatility target and the net beta cap widen to these; they fall back the moment it is not.
+    risk_boost: bool = True
+    risk_boost_vol_target_pct: float = 150.0
+    risk_boost_net_beta_cap: float = 2.0
+    risk_boost_on_profit_pct: float = 0.5  # open profit (% of equity) that switches it on; off below 0
+    risk_boost_max_drawdown_pct: float = 20.0  # never while the account is this far below its peak
     # Sprint legs: short-term leverage on trades that are already winning, sized by the risk to their stop.
     sprint: bool = True
     sprint_risk_pct: float = 3.0  # each sprint loses at most this share of equity if its stop is hit
@@ -239,6 +246,11 @@ def load_settings(env_file: str | None = None) -> Settings:
         vol_scale_max=min(max(_float("HL_VOL_SCALE_MAX", d.vol_scale_max), 1.0), 5.0),
         vol_scale_min=min(max(_float("HL_VOL_SCALE_MIN", d.vol_scale_min), 0.05), 1.0),
         net_beta_cap=max(_float("HL_NET_BETA_CAP", d.net_beta_cap), 0.0),
+        risk_boost=_bool("HL_RISK_BOOST", d.risk_boost),
+        risk_boost_vol_target_pct=min(max(_float("HL_RISK_BOOST_VOL_TARGET_PCT", d.risk_boost_vol_target_pct), 0.0), 300.0),
+        risk_boost_net_beta_cap=min(max(_float("HL_RISK_BOOST_NET_BETA_CAP", d.risk_boost_net_beta_cap), 0.0), 5.0),
+        risk_boost_on_profit_pct=max(_float("HL_RISK_BOOST_ON_PROFIT_PCT", d.risk_boost_on_profit_pct), 0.0),
+        risk_boost_max_drawdown_pct=max(_float("HL_RISK_BOOST_MAX_DRAWDOWN_PCT", d.risk_boost_max_drawdown_pct), 0.0),
         sprint=_bool("HL_SPRINT", d.sprint),
         sprint_risk_pct=min(max(_float("HL_SPRINT_RISK_PCT", d.sprint_risk_pct), 0.1), 10.0),
         sprint_total_risk_pct=min(max(_float("HL_SPRINT_TOTAL_RISK_PCT", d.sprint_total_risk_pct), 0.1), 20.0),

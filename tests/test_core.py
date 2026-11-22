@@ -2921,3 +2921,44 @@ def test_every_provider_failing_is_an_error(stack, monkeypatch):
     monkeypatch.setattr(a, "_loop_claude", lambda *x: (_ for _ in ()).throw(AgentError("down")))
     with pytest.raises(AgentError):
         a.run_cycle()
+
+
+def test_earned_risk_widens_limits_only_while_the_book_is_in_profit(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    runner = auto.PortfolioRunner(s, ex)
+    acct = lambda pnl, eq=10_000.0: AccountState(eq, eq, 0.0, {"BTC": Position("BTC", 1.0, 100.0, 100.0, unrealized_pnl=pnl)})
+    monkeypatch.setattr(ex.risk, "status", lambda eq: {"drawdown_pct": 10.0})
+    runner._update_risk_boost(acct(20.0))  # +0.2%: not yet
+    assert not runner.state["risk_boost"]["on"]
+    runner._update_risk_boost(acct(60.0))  # +0.6%: on
+    assert runner.state["risk_boost"]["on"]
+    runner._update_risk_boost(acct(10.0))  # +0.1%: stays on (no flapping)
+    assert runner.state["risk_boost"]["on"]
+    runner._update_risk_boost(acct(-5.0))  # the open book is losing: off
+    assert not runner.state["risk_boost"]["on"]
+    monkeypatch.setattr(ex.risk, "status", lambda eq: {"drawdown_pct": 25.0})
+    runner._update_risk_boost(acct(500.0))  # deep in drawdown: never
+    assert not runner.state["risk_boost"]["on"]
+
+
+def test_earned_risk_uses_the_wider_limits_in_the_overlay(stack, monkeypatch):
+    import numpy as np
+    import pandas as pd
+
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    s.net_beta_cap, s.vol_target_pct, s.vol_target_min_pct, s.vol_target_max_pct, s.vol_scale_max = 1.0, 50.0, 50.0, 50.0, 5.0
+    s.vol_scale_min = 0.0001  # let the scale follow the target freely in this test
+    runner = auto.PortfolioRunner(s, ex)
+    cov = pd.DataFrame([[1.0]], index=["BTC"], columns=["BTC"])  # 100% annual vol
+    monkeypatch.setattr(runner, "_risk_inputs", lambda coins: (cov, pd.Series({"BTC": 1.0})))
+    out = lambda: {"BTC": {"fraction": 3.0, "parts": []}}
+    normal = runner._overlay(out(), commit=False)["BTC"]["fraction"]
+    runner.state["risk_boost"] = {"on": True}
+    boosted = runner._overlay(out(), commit=False)["BTC"]["fraction"]
+    assert normal <= 1.0 + 1e-9  # inside the normal 1.0 beta cap
+    assert boosted == pytest.approx(min(3 * normal, 2.0), rel=0.02)  # 150% vs 50% target: 3x, up to the 2.0 cap
+    assert boosted > 2 * normal
