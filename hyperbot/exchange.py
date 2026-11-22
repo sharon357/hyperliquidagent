@@ -377,8 +377,11 @@ class HyperliquidBroker(Broker):
         wallet = eth_account.Account.from_key(settings.private_key)
         # With an API (agent) wallet the key signs for the main account's address.
         self.address = settings.account_address or wallet.address
-        self.info = Info(settings.api_url, skip_ws=True)
-        self.exchange = Exchange(wallet, settings.api_url, account_address=self.address)
+        # The SDK's default is no timeout at all: one stalled request then blocks the whole bot forever while it
+        # holds the trading lock (it froze for hours this way). Every call now fails after 20s and is retried
+        # on the next tick instead.
+        self.info = Info(settings.api_url, skip_ws=True, timeout=20)
+        self.exchange = Exchange(wallet, settings.api_url, account_address=self.address, timeout=20)
         universe = self.info.meta()["universe"]
         self._sz_decimals = {a["name"]: int(a["szDecimals"]) for a in universe}
         self._max_leverage = {a["name"]: int(a.get("maxLeverage", 1)) for a in universe}

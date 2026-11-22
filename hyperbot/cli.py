@@ -816,10 +816,24 @@ def serve(
                 )
             except Exception as e:  # keep the API up and try again next tick
                 console.log(f"autopilot tick failed ({type(e).__name__}): {e}")
+            last_tick[0] = time.time()
             wake.wait(wait)
             wake.clear()
 
+    last_tick = [0.0]  # when the last tick finished (0 = the first has not yet: start-up research can be long)
+
+    def watchdog():
+        # A tick that never returns (a network call stuck with the trading lock held) froze the bot for hours
+        # while the process looked alive. If no tick has finished for 30 minutes, exit so Railway restarts us;
+        # the exchange stops stay in place meanwhile and state reloads from disk.
+        while True:
+            time.sleep(60)
+            if last_tick[0] and time.time() - last_tick[0] > 1800:
+                console.log("watchdog: no autopilot tick has finished for 30 minutes; exiting so the service restarts")
+                os._exit(3)
+
     threading.Thread(target=loop, daemon=True, name="autopilot").start()
+    threading.Thread(target=watchdog, daemon=True, name="watchdog").start()
     port = port or int(os.getenv("PORT", "8787"))
     console.print(f"API on http://{host}:{port} (token {'required' if token else 'not set: localhost only'}); autopilot ticking every {tick}")
     uvicorn.run(create_app(service, token=token), host=host, port=port, log_level="warning")
