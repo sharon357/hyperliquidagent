@@ -219,6 +219,7 @@ class MarketWatcher:
         self.stop = threading.Event()
         self.last_event: dict[tuple[str, str], float] = {}  # (coin, kind) -> when it last caused an action or a review
         self.last_logged: dict[tuple[str, str], tuple[float, float]] = {}
+        self.copy_reviews: dict = {}
         self.sprint_best: dict[str, float] = {}  # best price since each coin's sprint began
         self.sprint_start: dict[str, float] = {}
         try:
@@ -407,6 +408,7 @@ class MarketWatcher:
         act_at = self.s.watch_act_move_pct / 100
         out = []
         out += self.sprint_events(now)
+        out += self.copy_events(now)
         for coin, pos in self.positions().items():
             side = 1 if pos.size > 0 else -1
             notional = abs(pos.notional)
@@ -478,6 +480,33 @@ class MarketWatcher:
                     "position_usd": round(pos.notional, 2), "at_stake_usd": round(notional * 0.005 * ACT_PROBABILITY, 2),
                     "what": f"${burst:,.0f} of {'longs' if hurt == 'A' else 'shorts'} liquidated on Binance {coin} in {w:.0f}s, against our position",
                 })
+        return out
+
+    def copy_events(self, now: float) -> list[dict]:
+        """Fresh copy signals from the scout, as events that wake the manager (within a daily cap and the budget)."""
+        scout = getattr(self.pilot.runner, "copy", None)
+        if scout is None:
+            return []
+        day = utc_now().strftime("%Y-%m-%d")
+        if self.copy_reviews.get("day") != day:
+            self.copy_reviews = {"day": day, "count": 0}
+        out = []
+        for sig in scout.take_pending():
+            if self.copy_reviews["count"] >= self.s.copy_max_reviews_per_day:
+                break  # still in the ledger; just not worth more reviews today
+            self.copy_reviews["count"] += 1
+            t = sig["track"]
+            burst = ", ".join(f"{k} {v:+.2f}%" for k, v in sig["burst_pct"].items())
+            out.append({
+                "kind": "copy_signal", "coin": sig["coin"], "always_review": True, "signal_id": sig["id"],
+                "at_stake_usd": round(0.02 * float(getattr(self, "_equity", 0.0) or 0.0), 2), "wallet": sig["wallet"],
+                "what": f"COPY SIGNAL: wallet {sig['wallet']} ({'up ' + burst if burst else 'burst unknown'}; record: day "
+                        f"{t['roi_day'] * 100:+.1f}%, week {t['roi_week'] * 100:+.1f}%, month {t['roi_month'] * 100:+.1f}%, "
+                        f"${t['account_usd']:,.0f} account) just {sig['action']} a {sig['side']} {sig['coin']} worth ${sig['their_usd']:,.0f} "
+                        f"({sig['their_leverage']}x its account) at {sig['px']:.6g}; {sig['other_leaders_on_this_side']} other watched winner(s) are "
+                        f"{sig['side']} {sig['coin']} now. Decide whether to copy it (copy_{sig['side']} with copy_wallet), "
+                        f"and check the copy ledger in get_market_pulse first",
+            })
         return out
 
     def live_price(self, coin: str, now: float) -> float | None:

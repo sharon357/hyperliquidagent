@@ -96,6 +96,17 @@ class Settings:
     sprint_min_gain_x_fees: float = 5.0  # a sprint's take-profit must be at least this many round-trip costs
     bank_daily_reset: bool = True  # the profit-target bank counts from the start of each UTC day
     kill_switch: bool = True  # switch off a strategy whose live trades keep losing (HL_KILL_SWITCH)
+    # Copy-trade scout: watch consistently winning wallets and hand their fresh openings to the manager.
+    copy: bool = True
+    copy_leaders: int = 30  # wallets watched
+    copy_min_account_usd: float = 50_000.0
+    copy_min_month_pnl_usd: float = 10_000.0
+    copy_max_month_turnover: float = 150.0  # a month's volume / account above this = a market maker, skipped
+    copy_min_burst_pct: float = 0.5  # the wallet must be up at least this much over the last hour
+    copy_min_position_pct: float = 10.0  # an opening must be at least this share of the wallet's account
+    copy_refresh_min: float = 360.0  # how often the leaderboard is re-read (each read peaks at ~300 MB)
+    copy_poll_s: float = 60.0  # how often each watched wallet is read
+    copy_max_reviews_per_day: int = 20  # copy signals that may wake the manager per UTC day
     kill_min_trades: int = 15  # closed live trades needed before it can trigger
     kill_lookback_days: float = 14.0  # live record it judges
     kill_days: float = 7.0  # how long the strategy stays off
@@ -225,6 +236,16 @@ def load_settings(env_file: str | None = None) -> Settings:
         sprint_min_gain_x_fees=max(_float("HL_SPRINT_MIN_GAIN_X_FEES", d.sprint_min_gain_x_fees), 1.0),
         bank_daily_reset=_bool("HL_BANK_DAILY_RESET", d.bank_daily_reset),
         kill_switch=_bool("HL_KILL_SWITCH", d.kill_switch),
+        copy=_bool("HL_COPY", d.copy),
+        copy_leaders=min(max(_int("HL_COPY_LEADERS", d.copy_leaders), 1), 100),
+        copy_min_account_usd=max(_float("HL_COPY_MIN_ACCOUNT_USD", d.copy_min_account_usd), 1000.0),
+        copy_min_month_pnl_usd=max(_float("HL_COPY_MIN_MONTH_PNL_USD", d.copy_min_month_pnl_usd), 0.0),
+        copy_max_month_turnover=max(_float("HL_COPY_MAX_MONTH_TURNOVER", d.copy_max_month_turnover), 1.0),
+        copy_min_burst_pct=_float("HL_COPY_MIN_BURST_PCT", d.copy_min_burst_pct),
+        copy_min_position_pct=max(_float("HL_COPY_MIN_POSITION_PCT", d.copy_min_position_pct), 0.0),
+        copy_refresh_min=max(_float("HL_COPY_REFRESH_MIN", d.copy_refresh_min), 15.0),
+        copy_poll_s=max(_float("HL_COPY_POLL_S", d.copy_poll_s), 20.0),
+        copy_max_reviews_per_day=max(_int("HL_COPY_MAX_REVIEWS_PER_DAY", d.copy_max_reviews_per_day), 0),
         kill_min_trades=int(max(_float("HL_KILL_MIN_TRADES", d.kill_min_trades), 3)),
         kill_lookback_days=min(max(_float("HL_KILL_LOOKBACK_DAYS", d.kill_lookback_days), 1.0), 30.0),
         kill_days=min(max(_float("HL_KILL_DAYS", d.kill_days), 0.5), 60.0),

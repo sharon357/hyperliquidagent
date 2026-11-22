@@ -801,6 +801,10 @@ def serve(
         from .watcher import MarketWatcher
 
         pilot.runner.watcher = MarketWatcher(s, pilot, wake, console.log).start()  # the manager reads its market pulse
+        if s.copy:
+            from .copytrade import CopyScout
+
+            pilot.runner.copy = CopyScout(s, pilot, console.log).start()  # copy-trade signals and their ledger
 
     def loop():
         while True:

@@ -283,6 +283,12 @@ def make_playbook(
         elif row["oos_sharpe"] <= 0:
             warnings.append(f"{label}: out-of-sample Sharpe is {row['oos_sharpe']} (it lost money on unseen data)")
         params = dict(row["live_params"]) if row else {}
+        if name in ("copy_long", "copy_short"):
+            wallet = str(a.get("copy_wallet") or (a.get("params") or {}).get("wallet") or "").strip().lower()
+            if not re.fullmatch(r"0x[0-9a-f]{40}", wallet):
+                warnings.append(f"dropped {label}: a copy leg needs copy_wallet, the 0x address it follows")
+                continue
+            params = {"wallet": wallet}
         try:
             wants_no_stop = float(a.get("stop_loss_pct") or 0) < 0
         except (TypeError, ValueError):
@@ -472,6 +478,8 @@ class PortfolioRunner:
         bot well inside Hyperliquid's request budget). If a fetch or the strategy fails, the last known
         signal is reused and the error logged, so one bad coin cannot stop the management of every other.
         """
+        if a.get("strategy") in ("copy_long", "copy_short"):
+            return self._copy_signal(a)
         key = f"{a['coin']}|{a['interval']}|{a['strategy']}|{json.dumps(a.get('params') or {}, sort_keys=True)}"
         cache = self.__dict__.setdefault("_sig_cache", {})
         hit = cache.get(key)
@@ -493,6 +501,55 @@ class PortfolioRunner:
                 return hit["sig"]
             return None
 
+    def _copy_signal(self, a: dict) -> float | None:
+        """A copy leg follows a wallet, not candles.
+
+        - In (+-1) while the wallet holds that side of the coin; out (0) once it has cut below 30% of the largest
+          size it held while we followed it (a dust remainder is not "still holding").
+        - One-shot: once out, the leg stays out until the manager writes a new playbook, so a wallet that re-opens
+          later cannot pull us back in by itself.
+        - Stale data keeps the last known signal for up to 30 minutes (the coin's stops and trail keep running);
+          after that the leg exits rather than follow a wallet it can no longer see. Before any reading at all it is
+          unknown (None: the coin is held as it is).
+        """
+        side = 1 if a["strategy"] == "copy_long" else -1
+        wallet = str((a.get("params") or {}).get("wallet") or "").lower()
+        key = f"{wallet}|{a['coin']}|{side}"
+        legs = self.state.setdefault("copy_legs", {})
+        ctx = self.__dict__.get("_ctx")
+        commit = getattr(ctx, "commit", True) if ctx is not None else True
+        # A preview (targets(commit=False)) computes the same answer but writes nothing.
+        st = legs.setdefault(key, {}) if commit else dict(legs.get(key, {}))
+        if st.get("done"):
+            return 0.0
+        scout = getattr(self, "copy", None)
+        size = scout.size(wallet, a["coin"], side) if scout else None
+        now = time.time()
+        if size is None:
+            if st.get("last") is None:
+                return None
+            # Blindness counts from when this process could first see (a restart is not 30 minutes of looking away).
+            since = max(float(st.get("last_at", now)), float(getattr(scout, "started_at", 0.0) or 0.0))
+            if now - since > 1800:
+                st["done"] = "lost sight of the wallet for 30 minutes"
+                return 0.0
+            return st["last"]
+        if size <= 0:
+            # The wallet holds nothing on our side (flat, or on the other side): never in. If we were in, it has
+            # closed or flipped, so this copy is over.
+            if st.get("last"):
+                st["done"] = "the wallet closed or flipped its position"
+            st.update(last=0.0, last_at=now)
+            return 0.0
+        peak = max(float(st.get("peak", 0.0)), size)
+        st["peak"] = peak
+        if size < 0.3 * peak:
+            st["done"] = "the wallet cut its position below 30% of its largest size"
+            st.update(last=0.0, last_at=now)
+            return 0.0
+        st.update(last=float(side), last_at=now)
+        return float(side)
+
     def killed(self) -> dict:
         """Strategies (``name@interval``) the kill switch has switched off, with until when and why."""
         k = self.state.get("killed", {})
@@ -509,6 +566,8 @@ class PortfolioRunner:
 
     def targets(self, playbook: dict, commit: bool = True, positions: dict | None = None) -> dict[str, dict]:
         """Net target exposure per coin (as a fraction of equity) and the stop to use."""
+        # Per thread: a preview from the manager's thread must not decide whether the live tick's copy legs commit.
+        self.__dict__.setdefault("_ctx", threading.local()).commit = commit
         out: dict[str, dict] = {}
         day_off = bool(self.s.day_intervals) and bool(self._day_state()["done"])
         killed = self.killed()
@@ -944,6 +1003,7 @@ Be decisive. Do not pad a decision with reasons to be smaller, do not treat an e
 There is no preferred market. BTC, ETH and SOL are in the scorecard because they are the most liquid, not because they are the right answer, and for a small account chasing growth they often are not: their daily ranges are small. Compare candidates on what they can earn for this account: expected move (`coin_daily_vol_pct`, `atr_pct`, recent returns), strength of evidence (`psr`, `dsr`, folds), and whether the minimum order lets you hold a meaningful position. Pick a major only when it wins on those terms.
 
 Ways to take risk intelligently, all available to you:
+- Copy trades. The code watches about 30 Hyperliquid wallets that have made money over the day, the week, the month and all time (market makers excluded) and reads their positions every minute. When one that is also up over the last hour opens or adds to a position on one of our coins, you are called with the signal: the wallet's record, its size and leverage, how many other watched winners are on the same side, and the coin's order flow. `get_market_pulse` shows the recent signals and the ledger, which scores every signal ever seen after 15 minutes, 1 hour and 4 hours net of costs. Copy one with an allocation `copy_long` / `copy_short` on interval 1h with `copy_wallet` set to the address: it holds while that wallet holds and exits once the wallet has cut below 30% of its largest size (keep a stop of your own). A copy leg is one-shot: once it has exited it stays out while it is in the playbook, so drop finished copy legs; to copy the same wallet and coin again after a fresh signal, drop the leg in one rewrite and add it back in a later one. This section applies only while `get_market_pulse` shows `copy_trading`. Judge each signal on its merits (does our own flow and trend agree, is the wallet's leverage sane, are several winners on the same side) and let the ledger set how hard you lean on copying: until it has a few dozen scored signals with a positive average net return, treat a copy as a normal-sized discretionary bet; once it shows an edge, size up, and a copy that starts winning can be pressed with a sprint like any other winner. The kill switch watches copy legs like every other strategy.
 - Rule-based allocations from the scorecard: the default, because they have out-of-sample evidence behind them.
 - Relative strength across coins: `coin_return_7d_pct` and `coin_return_30d_pct` let you rank the universe. Strong coins tend to keep outperforming weak ones over days to weeks, and the gap is tradable from both sides.
 - Hedged structures: hold a long in one coin and a short in another so that a market-wide move largely cancels and you are paid for the difference between them. A long in the strongest coin against a short in the weakest, or a position in a small perp with an offsetting position in BTC, lets you run more size in your best idea for the same account risk. Use a hedge to keep a position you believe in through a market wobble instead of closing it.
@@ -1031,9 +1091,10 @@ MANAGER_TOOLS = [
                         "properties": {
                             "coin": {"type": "string"},
                             "interval": {"type": "string", "description": "Timeframe as it appears in the scorecard"},
-                            "strategy": {"type": "string", "description": "A strategy from the scorecard, or hold_long / hold_short for a discretionary position or hedge leg"},
+                            "strategy": {"type": "string", "description": "A strategy from the scorecard, hold_long / hold_short for a discretionary position or hedge leg, or copy_long / copy_short to follow a wallet (with copy_wallet)"},
                             "weight": {"type": "number", "description": "Fraction of equity this strategy controls at full signal, e.g. 0.25"},
                             "stop_loss_pct": {"type": "number", "description": "Stop distance in percent; 0 to use three times ATR; -1 for no stop at all (only if stop_loss_required is false in the risk limits)"},
+                            "copy_wallet": {"type": "string", "description": "For copy_long / copy_short: the 0x address of the wallet followed (from the copy signals in get_market_pulse). The leg holds while that wallet holds the same side of the coin and exits when it exits. Empty string for every other leg."},
                             "sprint_risk_pct": {"type": "number", "description": "For a sprint: the share of equity it may lose if its stop is hit, which sets its leverage (size = risk / stop distance). Up to the owner's sprint_risk_pct (3); 0 = that maximum. Ignored for normal legs."},
                             "sprint": {"type": "boolean", "description": "true = a short-term leveraged press on a trade that is already winning: sized so its stop costs sprint_risk_pct of equity (up to 10x on core coins, 3x on others), outside the volatility target, only while a same-side position on the coin is in profit, ended after sprint_max_hours. Needs a tight stop (at most sprint_max_stop_pct); that stop trims only the sprint, the base keeps its own. false for every normal leg."},
                             "take_profit_pct": {"type": "number", "description": "Close the position after this favourable move in percent; 0 for none"},
@@ -1041,7 +1102,7 @@ MANAGER_TOOLS = [
                             "breakeven_at_pct": {"type": "number", "description": "Once the trade has been this many percent in profit, the stop moves to at least the entry price. 0 = the account default, -1 = never"},
                             "max_hold_hours": {"type": "number", "description": "Time limit: close the position if it is still open after this many hours. 0 = no limit"},
                         },
-                        "required": ["coin", "interval", "strategy", "weight", "stop_loss_pct", "take_profit_pct", "trail_pct", "breakeven_at_pct", "max_hold_hours", "sprint", "sprint_risk_pct"],
+                        "required": ["coin", "interval", "strategy", "weight", "stop_loss_pct", "take_profit_pct", "trail_pct", "breakeven_at_pct", "max_hold_hours", "sprint", "sprint_risk_pct", "copy_wallet"],
                         "additionalProperties": False,
                     },
                 },
@@ -1336,7 +1397,9 @@ class PortfolioAgent(TradingAgent):
         if w is None:
             return {"note": "the order-book watcher is not running in this process"}
         coins = [norm_coin(c) for c in (a.get("coins") or [])] or None
+        scout = getattr(self.runner, "copy", None)
         return {"pulse": w.pulse(coins), "market": w.market_context(), "binance_streaming": w.binance_ok,
+                **({"copy_trading": scout.summary()} if scout else {}),
                 "note": "flow_5m_unusualness_z compares the last 5 minutes' net flow with the earlier 5-minute windows of the last hour (robust z); positive flow = takers buying"}
 
     def tool_get_track_record(self, a: dict) -> dict:
@@ -1512,6 +1575,23 @@ class PortfolioAgent(TradingAgent):
         # runner ends any whose leg is gone (restoring the base stop). Finished or cut sprints start fresh.
         self.runner.state["sprints"] = {k: v for k, v in self.runner.state.get("sprints", {}).items()
                                         if v.get("on") and not v.get("done")}  # a cut one still on is ended next tick
+        allocs = list(a.get("allocations") or [])
+        refused = []
+        if getattr(self.runner, "copy", None) is None:
+            # Without the scout a copy leg could never see its wallet and would hold its coin blind.
+            refused = [x for x in allocs if x.get("strategy") in ("copy_long", "copy_short")]
+            allocs = [x for x in allocs if x not in refused]
+        a = {**a, "allocations": allocs}
+        # A finished copy leg stays finished while it is in the playbook (a rewrite for other reasons must not re-arm
+        # it); dropping it forgets it, so it can be written again after a fresh signal.
+        keep = set()
+        for x in allocs:
+            if x.get("strategy") in ("copy_long", "copy_short"):
+                w = str(x.get("copy_wallet") or (x.get("params") or {}).get("wallet") or "").strip().lower()
+                keep.add(f"{w}|{norm_coin(str(x.get('coin', '')))}|{1 if x['strategy'] == 'copy_long' else -1}")
+        legs = self.runner.state.get("copy_legs", {})
+        for k in [k for k in legs if k not in keep]:
+            legs.pop(k)
         want = float(a.get("vol_target_pct") or 0)
         if want > 0:
             lo, hi = self.s.vol_target_min_pct, self.s.vol_target_max_pct
@@ -1521,6 +1601,8 @@ class PortfolioAgent(TradingAgent):
             self.s, load_scorecard(self.s), a.get("allocations") or [], a.get("risk_scale", 1.0), a.get("rationale", ""), source="llm"
         )
         self.journal.write("playbook", source="llm", allocations=pb["allocations"], risk_scale=pb["risk_scale"], warnings=warnings)
+        if refused:
+            warnings.append(f"dropped {len(refused)} copy leg(s): the copy-trade scout is not running in this process")
         return {"status": "saved", "playbook": pb, "warnings": warnings}
 
 

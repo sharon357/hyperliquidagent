@@ -2476,3 +2476,297 @@ def test_day_sleeve_stops_for_the_day_at_its_target_and_at_its_loss_limit(stack,
     runner.step(pb)
     assert "loss limit" in runner.state["day"]["done"]
     assert "15m" in ex.risk.limits()["day_trading_sleeve"]
+
+
+# ------------------------------------------------------------------ copy trading
+def _lb_row(addr, acct, day, week, month, allt, month_pnl, month_vlm, all_vlm=None):
+    w = lambda roi, pnl=0.0, vlm=0.0: {"roi": str(roi), "pnl": str(pnl), "vlm": str(vlm)}
+    return {"ethAddress": addr, "accountValue": str(acct), "windowPerformances": [
+        ["day", w(day)], ["week", w(week)], ["month", w(month, month_pnl, month_vlm)],
+        ["allTime", w(allt, 0.0, 3 * month_vlm if all_vlm is None else all_vlm)]]}
+
+
+def _addr(i):
+    return "0x" + f"{i:040x}"
+
+
+def test_copy_picks_consistent_winners_not_market_makers_or_one_day_wonders(tmp_path):
+    from hyperbot.copytrade import pick_leaders
+
+    s = Settings(state_dir=tmp_path, data_dir=tmp_path)
+    a = _addr
+    rows = [
+        _lb_row(a(1), 200_000, 0.01, 0.05, 0.20, 1.0, 40_000, 2_000_000),  # steady winner
+        _lb_row(a(2), 200_000, 0.30, -0.10, 0.05, 0.2, 10_000, 1_000_000),  # huge day, losing week
+        _lb_row(a(3), 5_000_000, 0.001, 0.01, 0.02, 0.05, 100_000, 5_000_000_000),  # market maker: 1000x turnover
+        _lb_row(a(4), 20_000, 0.02, 0.05, 0.3, 2.0, 6_000, 100_000),  # too small
+        _lb_row(a(5), 500_000, 0.02, 0.10, 0.40, 3.0, 200_000, 5_000_000),  # the best steady winner
+    ]
+    assert [x["wallet"] for x in pick_leaders(rows, s)] == [a(5), a(1)]
+
+
+def test_copy_skips_hot_streaks_new_wallets_and_wallets_that_do_not_trade(tmp_path):
+    from hyperbot.copytrade import pick_leaders
+
+    s = Settings(state_dir=tmp_path, data_dir=tmp_path)
+    a = _addr
+    rows = [
+        _lb_row(a(1), 800_000, 3.9, 37.0, 181.0, 200.0, 5_000_000, 0),  # +18,000% with no volume: deposits, not trading
+        _lb_row(a(2), 200_000, 0.01, 0.05, 0.2, 1.0, 40_000, 100_000),  # trades only 0.5x its account a month
+        _lb_row(a(3), 200_000, 0.1, 2.3, 3.2, 4.0, 400_000, 2_000_000),  # +230% in a week: a streak
+        _lb_row(a(4), 200_000, 0.05, 0.5, 0.5, 0.5, 100_000, 2_000_000, all_vlm=2_000_000),  # under a month old
+        _lb_row(a(5), 200_000, 0.01, 0.05, 0.2, 1.0, 40_000, 2_000_000),  # a real trader
+        _lb_row("0x" + "z" * 40, 200_000, 0.01, 0.05, 0.2, 1.0, 40_000, 2_000_000),  # not a hex address
+    ]
+    assert [x["wallet"] for x in pick_leaders(rows, s)] == [a(5)]
+
+
+class _FakeHL:
+    """Answers the copy scout's /info calls from a dict that tests change between polls."""
+
+    def __init__(self):
+        self.accounts, self.mids = {}, {"BTC": 100.0, "ETH": 10.0}
+
+    def post(self, url, json=None, timeout=None):
+        import types
+
+        body = json
+        if body["type"] == "allMids":
+            data = {k: str(v) for k, v in self.mids.items()}
+        else:
+            acct, pos = self.accounts[body["user"]]
+            data = {"marginSummary": {"accountValue": str(acct)},
+                    "assetPositions": [{"position": {"coin": c, "szi": str(sz), "entryPx": "100"}} for c, sz in pos.items()]}
+        return types.SimpleNamespace(json=lambda: data, raise_for_status=lambda: None)
+
+    def get(self, url, timeout=None):
+        raise ConnectionError("leaderboard down")
+
+
+def _scout(tmp_path):
+    from hyperbot.copytrade import CopyScout
+
+    s = Settings(state_dir=tmp_path, data_dir=tmp_path, coins=["BTC", "ETH"], taker_fee=0.0005, slippage_bps=0.0)
+    hl = _FakeHL()
+    scout = CopyScout(s, log=lambda m: None, session=hl)
+    w = "0x" + "a" * 40
+    scout.leaders = [{"wallet": w, "account_usd": 100_000, "roi_day": 0.02, "roi_week": 0.05, "roi_month": 0.2, "roi_all": 1.0, "pnl_month_usd": 20_000, "score": 1}]
+    return scout, hl, w
+
+
+def test_copy_signal_needs_a_hot_wallet_opening_a_real_position(tmp_path):
+    scout, hl, w = _scout(tmp_path)
+    t = 1_000_000.0
+    hl.accounts[w] = (100_000, {})
+    assert scout.poll(t) == []  # first look: nothing is "new"
+    hl.accounts[w] = (101_000, {"BTC": 50.0, "ETH": 100.0})  # +1% in the hour; BTC $5,000 = 5% of it, ETH $1,000
+    assert scout.poll(t + 3600) == []  # both too small a share of the account (10% minimum)
+    hl.accounts[w] = (101_500, {"BTC": 200.0, "ETH": 100.0})  # BTC now 4x the size, $20,000 = 20% of the account
+    new = scout.poll(t + 3660)
+    assert [(x["coin"], x["side"], x["action"]) for x in new] == [("BTC", "long", "added")]
+    assert scout.size(w, "BTC", 1, now=t + 3700) == 200.0 and scout.size(w, "BTC", -1, now=t + 3700) == 0.0
+    assert scout.size(w, "BTC", 1, now=t + 3660 + 1000) is None  # stale data: unknown, never "out"
+    hl.mids["BTC"] = 101.0
+    scout.poll(t + 3660 + 900)
+    assert new[0]["scores"]["15m"] == pytest.approx(1.0 - 0.1)  # +1% minus a 0.1% round trip
+
+
+def test_copy_signal_is_ignored_when_the_wallet_is_not_hot(tmp_path):
+    scout, hl, w = _scout(tmp_path)
+    t = 1_000_000.0
+    hl.accounts[w] = (100_000, {})
+    scout.poll(t)
+    hl.accounts[w] = (99_000, {"BTC": 300.0})  # down 1% over the hour while opening: not a hot hand
+    assert scout.poll(t + 3600) == []
+
+
+def test_audit_copy_a_deposit_is_not_a_hot_hand(tmp_path):
+    scout, hl, w = _scout(tmp_path)
+    t = 1_000_000.0
+    hl.accounts[w] = (100_000, {})
+    scout.poll(t)
+    hl.accounts[w] = (150_000, {"BTC": 400.0})  # $50k deposited, then a $40k long
+    assert scout.poll(t + 3600) == []
+
+
+def test_audit_copy_a_price_move_is_not_an_add_and_one_trade_gives_one_signal(tmp_path):
+    scout, hl, w = _scout(tmp_path)
+    t = 1_000_000.0
+    hl.accounts[w] = (100_000, {"BTC": 150.0})
+    scout.poll(t)
+    hl.accounts[w], hl.mids["BTC"] = (101_000, {"BTC": 150.0}), 130.0  # same size, price up 30%
+    assert scout.poll(t + 3600) == []
+    hl.accounts[w] = (101_500, {"BTC": 300.0})
+    assert len(scout.poll(t + 3660)) == 1  # a real add
+    hl.accounts[w] = (102_000, {"BTC": 600.0})
+    assert scout.poll(t + 3720) == []  # scaling into the same trade: still one signal
+    hl.accounts[w] = (102_000, {})
+    scout.poll(t + 3780)
+    hl.accounts[w] = (102_600, {"BTC": 300.0})
+    assert len(scout.poll(t + 3840)) == 1  # closed and re-opened: a new trade
+
+
+def test_audit_copy_scout_keeps_polling_when_the_leaderboard_is_down(tmp_path, monkeypatch):
+    scout, hl, w = _scout(tmp_path)
+    hl.accounts[w] = (100_000, {"BTC": 200.0})
+    calls = {"n": 0}
+    real_poll = scout.poll
+
+    def poll(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            scout.stop.set()
+        return real_poll(*a, **k)
+
+    logs = []
+    scout.log = logs.append
+    monkeypatch.setattr(scout, "poll", poll)
+    scout.run()  # wallets first, then the leaderboard download raises, and the wallets are still read
+    assert calls["n"] == 2 and scout.size(w, "BTC", 1) == 200.0
+    assert any("refresh failed" in m for m in logs) and scout.leaders
+
+
+def types_ns(**kw):
+    import types
+
+    return types.SimpleNamespace(**kw)
+
+
+def test_copy_leg_follows_the_wallet_exits_on_a_cut_and_stays_out(stack):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    runner = auto.PortfolioRunner(s, ex)
+    leg = {"coin": "BTC", "interval": "1h", "strategy": "copy_long", "params": {"wallet": "0x" + "a" * 40}, "weight": 0.5, "stop_loss_pct": 5.0}
+    size = {"v": None}
+    runner.copy = types_ns(size=lambda wallet, coin, side: size["v"])
+    assert runner._signal(leg) is None  # nothing known yet: the coin is held as it is
+    size["v"] = 10.0
+    assert runner._signal(leg) == 1.0
+    size["v"] = 20.0
+    assert runner._signal(leg) == 1.0
+    size["v"] = 7.0  # still 35% of its largest size
+    assert runner._signal(leg) == 1.0
+    size["v"] = 0.001  # cut to dust: we are out
+    assert runner._signal(leg) == 0.0
+    size["v"] = 20.0  # the wallet re-opens later: we do not follow it back in by ourselves
+    assert runner._signal(leg) == 0.0
+
+
+def test_copy_leg_keeps_its_signal_through_a_short_outage_then_exits(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    runner = auto.PortfolioRunner(s, ex)
+    leg = {"coin": "BTC", "interval": "1h", "strategy": "copy_short", "params": {"wallet": "0x" + "a" * 40}, "weight": 0.5, "stop_loss_pct": 5.0}
+    size = {"v": 10.0}
+    runner.copy = types_ns(size=lambda wallet, coin, side: size["v"])
+    clock = {"t": 1_000_000.0}
+    monkeypatch.setattr(auto.time, "time", lambda: clock["t"])
+    assert runner._signal(leg) == -1.0
+    size["v"] = None
+    clock["t"] += 600
+    assert runner._signal(leg) == -1.0  # stale for 10 minutes: the last signal, so stops and trail keep running
+    clock["t"] += 1300
+    assert runner._signal(leg) == 0.0  # blind for over 30 minutes: out
+
+
+def test_copy_leg_needs_a_hex_wallet(stack):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    base = {"coin": "BTC", "interval": "1h", "strategy": "copy_short", "weight": 0.2, "stop_loss_pct": 3}
+    pb, warnings = auto.make_playbook(s, None, [base])
+    assert not pb["allocations"] and "copy_wallet" in warnings[-1]
+    pb, _ = auto.make_playbook(s, None, [{**base, "copy_wallet": "0x" + "z" * 40}])
+    assert not pb["allocations"]
+    pb, _ = auto.make_playbook(s, None, [{**base, "copy_wallet": "0x" + "B" * 40}])
+    assert pb["allocations"][0]["params"] == {"wallet": "0x" + "b" * 40}
+
+
+def test_copy_legs_are_refused_without_the_scout(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    monkeypatch.setattr(auto, "load_scorecard", lambda s_: None)
+    runner = auto.PortfolioRunner(s, ex)
+    agent = auto.PortfolioAgent(s, ex, data, client=object(), runner=runner)
+    leg = {"coin": "BTC", "interval": "1h", "strategy": "copy_long", "weight": 0.2, "stop_loss_pct": 3, "copy_wallet": "0x" + "a" * 40}
+    res = agent.tool_set_playbook({"allocations": [leg], "risk_scale": 1.0, "rationale": "copy"})
+    assert not res["playbook"]["allocations"] and "scout is not running" in res["warnings"][-1]
+
+
+def test_a_finished_copy_leg_is_not_re_armed_by_an_unrelated_rewrite(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    monkeypatch.setattr(auto, "load_scorecard", lambda s_: None)
+    runner = auto.PortfolioRunner(s, ex)
+    runner.copy = types_ns(size=lambda wallet, coin, side: 0.0)
+    agent = auto.PortfolioAgent(s, ex, data, client=object(), runner=runner)
+    wallet = "0x" + "a" * 40
+    leg = {"coin": "BTC", "interval": "1h", "strategy": "copy_long", "weight": 0.2, "stop_loss_pct": 3, "copy_wallet": wallet}
+    runner.state["copy_legs"] = {f"{wallet}|BTC|1": {"done": "the wallet closed", "peak": 10.0}}
+    agent.tool_set_playbook({"allocations": [leg], "risk_scale": 1.0, "rationale": "other change"})
+    assert runner.state["copy_legs"][f"{wallet}|BTC|1"]["done"]  # still finished
+    agent.tool_set_playbook({"allocations": [], "risk_scale": 1.0, "rationale": "drop it"})
+    assert f"{wallet}|BTC|1" not in runner.state["copy_legs"]  # dropped: forgotten, may be written again
+
+
+def test_watcher_wakes_the_manager_on_a_copy_signal_within_a_daily_cap(tmp_path):
+    w, journal = _watcher(tmp_path, {}, copy_max_reviews_per_day=1)
+    sig = {"id": "x", "wallet": "0x" + "a" * 40, "coin": "BTC", "side": "long", "px": 100.0, "their_usd": 20000, "their_leverage": 2.0,
+           "action": "opened", "burst_pct": {"60m": 1.2}, "other_leaders_on_this_side": 2,
+           "track": {"account_usd": 100000, "roi_day": 0.02, "roi_week": 0.05, "roi_month": 0.2}}
+    queue = [dict(sig), dict(sig, id="y", coin="ETH")]
+    w.pilot.runner.copy = types_ns(take_pending=lambda: [queue.pop(0) for _ in range(len(queue))])
+    evs = w.copy_events(1_000_000.0)
+    assert len(evs) == 1 and evs[0]["kind"] == "copy_signal" and "2 other watched winner(s)" in evs[0]["what"]
+    queue.append(dict(sig, id="z"))
+    assert w.copy_events(1_000_100.0) == []  # the daily cap is spent
+
+
+def test_audit2_copy_leg_never_enters_when_the_wallet_is_flat_or_on_the_other_side(stack):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    runner = auto.PortfolioRunner(s, ex)
+    leg = {"coin": "BTC", "interval": "1h", "strategy": "copy_long", "params": {"wallet": "0x" + "a" * 40}, "weight": 0.5, "stop_loss_pct": 5.0}
+    runner.copy = types_ns(size=lambda wallet, coin, side: 0.0)  # flat, or short (size() is 0 for the other side)
+    assert runner._signal(leg) == 0.0
+    assert runner._signal(leg) == 0.0
+    sizes = iter([10.0, 0.0, 10.0])
+    runner.copy = types_ns(size=lambda wallet, coin, side: next(sizes))
+    assert runner._signal(leg) == 1.0  # the wallet opens: in
+    assert runner._signal(leg) == 0.0  # it flips or closes: out
+    assert runner._signal(leg) == 0.0  # and we stay out
+
+
+def test_audit2_a_long_restart_does_not_end_a_copy_that_is_still_valid(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    runner = auto.PortfolioRunner(s, ex)
+    leg = {"coin": "BTC", "interval": "1h", "strategy": "copy_long", "params": {"wallet": "0x" + "a" * 40}, "weight": 0.5, "stop_loss_pct": 5.0}
+    clock = {"t": 1_000_000.0}
+    monkeypatch.setattr(auto.time, "time", lambda: clock["t"])
+    runner.copy = types_ns(size=lambda wallet, coin, side: 10.0, started_at=clock["t"])
+    assert runner._signal(leg) == 1.0
+    clock["t"] += 3 * 3600  # down for 3 hours; the new scout has not read the wallet yet
+    runner.copy = types_ns(size=lambda wallet, coin, side: None, started_at=clock["t"])
+    assert runner._signal(leg) == 1.0  # holds on its last signal: blindness counts from the restart
+    runner.copy = types_ns(size=lambda wallet, coin, side: 10.0, started_at=clock["t"])
+    assert runner._signal(leg) == 1.0
+
+
+def test_audit2_a_preview_does_not_change_copy_legs(stack):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    runner = auto.PortfolioRunner(s, ex)
+    leg = {"coin": "BTC", "interval": "1h", "strategy": "copy_long", "params": {"wallet": "0x" + "a" * 40}, "weight": 0.5, "stop_loss_pct": 5.0}
+    runner.copy = types_ns(size=lambda wallet, coin, side: 10.0)
+    runner.targets({"allocations": [leg]}, commit=False, positions={})
+    assert not runner.state.get("copy_legs")
+    runner.targets({"allocations": [leg]}, positions={})
+    assert runner.state["copy_legs"]["0x" + "a" * 40 + "|BTC|1"]["peak"] == 10.0
