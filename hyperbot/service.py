@@ -108,7 +108,7 @@ class Service:
 
     def _op_review_now(self, a):
         runner = self.tools.runner
-        runner.owner_review = str(a.get("note") or "no particular question")[:300]
+        runner.owner_review = str(a.get("note") or "no particular question")[:1500]
         return {"status": "requested", "note": "the autopilot reviews at its next tick; read the result with the journal operation (kind manager_cycle) in a few minutes"}
 
     def _op_strategies(self, a):

@@ -1899,7 +1899,8 @@ class AutoPilot:
         watched, self.runner.watcher_event = self.runner.watcher_event, None
         asked, self.runner.owner_review = self.runner.owner_review, None
         if asked and time.time() - self.last_owner_review < self.OWNER_REVIEW_GAP:
-            asked = None  # a review the owner asked for ran a few minutes ago: don't pay for another yet
+            # A review the owner asked for ran a few minutes ago: this one waits its turn (it is kept, not dropped).
+            self.runner.owner_review, asked = asked, None
         if event and (asked or watched):
             # A stop-out, kill-switch or big-move event must not be lost because another review runs this tick:
             # it goes into that review instead.
