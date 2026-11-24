@@ -3053,3 +3053,28 @@ def test_a_trim_that_rounds_below_the_exchange_minimum_is_rounded_up_not_rejecte
     b.account = lambda: types.SimpleNamespace(positions={"ZEC": types.SimpleNamespace(size=-0.012)})
     b.market("ZEC", 0.0115, reduce_only=True)
     assert sent[-1] == 0.01  # never past the whole position
+
+
+def test_bank_and_stop_closes_everything_once_and_parks_until_the_owner_resumes(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(-1.0))
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    ex.set_target("BTC", -2000.0, stop_loss_pct=5.0, source="test")
+    pnl = {"v": 50.0}
+    monkeypatch.setattr(ex, "pnl_report", lambda equity: {"trading_pnl_usd": pnl["v"]})
+
+    s.bank_and_stop_at_pnl_usd = 0.0  # off
+    assert pilot._bank_and_stop() is False
+    s.bank_and_stop_at_pnl_usd = 140.0
+    assert pilot._bank_and_stop() is False and "BTC" in broker.account().positions  # not there yet
+    pnl["v"] = 140.5
+    assert pilot.tick() == []  # target hit: flat, halted, nothing else runs
+    assert not broker.account().positions
+    assert ex.risk.state["halted"] and ex.risk.state["halt_reason"].startswith("owner profit target")
+    assert pilot.tick() == [] and not broker.account().positions  # stays parked
+
+    ex.risk.resume(broker.account().equity)  # the owner comes back
+    assert pilot._bank_and_stop() is False  # the same target does not fire again

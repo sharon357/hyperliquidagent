@@ -74,6 +74,9 @@ class Settings:
     # Direction lock: once the autopilot has exited a side on a coin, it may not take the opposite side for this many
     # hours (0 = off). Live record: flipping short -> long -> short inside an hour cost the most of any day.
     flip_lock_hours: float = 3.0
+    # The owner's bank-and-stop: once trading PnL since the start reaches this many dollars, close everything, halt,
+    # and stop reviewing until the owner resumes (0 = off). Trading PnL, so deposits and withdrawals never trigger it.
+    bank_and_stop_at_pnl_usd: float = 0.0
     require_stop: bool = True  # every position must carry a stop-loss
     bank_fraction: float = 0.5  # share of every position closed when the profit target is hit (1 = close everything)
     day_intervals: list[str] = field(default_factory=list)  # candle sizes that make up the day-trading sleeve, e.g. ['15m']
@@ -244,6 +247,7 @@ def load_settings(env_file: str | None = None) -> Settings:
         max_stop_loss_pct=_float("HL_MAX_STOP_LOSS_PCT", d.max_stop_loss_pct),
         rebalance_band=_float("HL_REBALANCE_BAND", d.rebalance_band),
         flip_lock_hours=min(max(_float("HL_FLIP_LOCK_HOURS", d.flip_lock_hours), 0.0), 48.0),
+        bank_and_stop_at_pnl_usd=_float("HL_BANK_AND_STOP_AT_PNL_USD", d.bank_and_stop_at_pnl_usd),
         require_stop=_bool("HL_REQUIRE_STOP", d.require_stop),
         default_trail_mult=_float("HL_DEFAULT_TRAIL_MULT", d.default_trail_mult),
         max_trail_pct=_float("HL_MAX_TRAIL_PCT", d.max_trail_pct),

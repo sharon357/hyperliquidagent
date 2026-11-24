@@ -1903,7 +1903,34 @@ class AutoPilot:
                 self.runner.review_requested = f"the kill switch switched off {leg} for {self.s.kill_days:g} days ({why}); positions it held will be closed"
         _write(self.runner.path, self.runner.state)
 
+    BANK_STOP_REASON = "owner profit target reached"
+
+    def _bank_and_stop(self) -> bool:
+        """The owner's bank-and-stop. True while the account is parked on it: everything closed, trading halted, no
+        reviews, until the owner resumes. Fires once per target (resuming does not re-trigger the same target)."""
+        risk, s = self.executor.risk, self.s
+        if risk.state.get("halted"):
+            return str(risk.state.get("halt_reason", "")).startswith(self.BANK_STOP_REASON)
+        target = float(s.bank_and_stop_at_pnl_usd or 0)
+        if target <= 0 or float(risk.state.get("bank_stop_done") or 0) == target:
+            return False
+        with self.lock:
+            equity = self.executor.account().equity
+            pnl = float(self.executor.pnl_report(equity).get("trading_pnl_usd") or 0.0)
+            if pnl < target:
+                return False
+            why = f"{self.BANK_STOP_REASON}: trading PnL ${pnl:.2f} >= ${target:.2f}; everything closed, waiting for the owner to resume"
+            risk.halt(why)
+            risk.state["bank_stop_done"] = target
+            risk._save()
+            closed = self.executor.flatten_all(source="autopilot", reason=why)
+        self.executor.journal.write("bank_and_stop", trading_pnl_usd=round(pnl, 2), target_usd=target, equity_usd=round(equity, 2), closed=closed)
+        self.log(f"BANK AND STOP: {why}")
+        return True
+
     def tick(self) -> list[dict]:
+        if self._bank_and_stop():
+            return []  # parked for the owner: no trading, no paid reviews
         self._kill_switch()
         card = load_scorecard(self.s)
         fresh = False
