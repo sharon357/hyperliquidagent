@@ -495,12 +495,81 @@ def test_portfolio_runner_follows_signals_and_blocks_after_stop(stack, monkeypat
     assert "BTC" not in broker.account().positions
     assert runner.step(pb)[0]["status"] == "noop"  # still long signal: stays out
 
-    signal["v"] = -1.0  # the strategy changes side: trading resumes
+    signal["v"] = -1.0  # the strategy changes side: the direction lock holds it flat for a while
+    assert runner.step(pb)[0]["status"] == "noop"
+    assert "BTC" not in broker.account().positions
+    runner.state["sides"]["BTC"]["exited"] -= s.flip_lock_hours * 3600 + 1  # lock over: trading resumes
     assert runner.step(pb)[0]["status"] == "executed"
     assert broker.account().positions["BTC"].size < 0
 
     assert runner.step({"allocations": []})[0]["status"] == "executed"  # empty playbook = flat
     assert not broker.account().positions
+
+
+def test_direction_lock_closes_instead_of_flipping_and_shows_in_the_playbook(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    signal = {"v": 1.0}
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(signal["v"]))
+    pb = {"risk_scale": 0.5, "allocations": [{"coin": "BTC", "interval": "1h", "strategy": "x", "params": {}, "weight": 0.8, "stop_loss_pct": 5.0}]}
+    runner = auto.PortfolioRunner(s, ex)
+    runner.step(pb)
+    assert broker.account().positions["BTC"].size > 0
+
+    signal["v"] = -1.0  # the manager or the rule wants the other side while the long is still open
+    res = runner.step(pb)[0]
+    assert "BTC" not in broker.account().positions  # closed, not flipped
+    assert any("direction lock" in p for p in res["signals"])
+    assert runner.step(pb)[0]["status"] == "noop"  # and stays flat during the lock
+    assert "BTC" in runner.flip_locked("BTC", -1, 0.0) or "no short" in runner.flip_locked("BTC", -1, 0.0)
+
+    signal["v"] = 1.0  # the same side as before is not locked
+    assert runner.step(pb)[0]["status"] == "executed"
+    assert broker.account().positions["BTC"].size > 0
+
+    s.flip_lock_hours = 0.0  # off: the old behaviour, a straight flip
+    signal["v"] = -1.0
+    runner.step(pb)
+    assert broker.account().positions["BTC"].size < 0
+
+
+def test_watcher_paces_the_reviews_it_starts(stack):
+    import threading
+    import types
+
+    from hyperbot import auto
+    from hyperbot.watcher import MarketWatcher
+
+    s, data, broker, ex = stack
+    pilot = types.SimpleNamespace(lock=threading.Lock(), executor=ex, runner=auto.PortfolioRunner(s, ex))
+    w = MarketWatcher(s, pilot, log=lambda m: None, binance=False)
+    evs = [{"coin": "ETH", "kind": "flow_burst", "what": "ETH flow against us", "at_stake_usd": 50.0, "always_review": True}]
+    w.events = lambda now: [dict(e) for e in evs]
+    t0 = 1_000_000.0
+    assert w.decide(t0) is not None  # the first one wakes the manager
+    w.last_event.clear()
+    assert w.decide(t0 + 60) is None  # a minute later: paced, no second review
+    assert w.decide(t0 + 60 * s.watch_review_gap_min + 1) is not None  # the gap has passed: reviewed
+    t1 = t0 + 60 * s.watch_review_gap_min + 1
+    evs[0].update(kind="winner", dedupe="ETH|1")  # winners are time-critical: the short gap
+    w.last_event.clear()
+    assert w.decide(t1 + 60) is None
+    assert w.decide(t1 + 60 * s.watch_review_gap_fast_min + 1) is not None
+
+
+def test_net_deposits_count_the_fee_on_a_transfer_out():
+    from hyperbot.exchange import HyperliquidBroker
+
+    b = HyperliquidBroker.__new__(HyperliquidBroker)
+    b.address = "0xme"
+    b.info = type("I", (), {"post": lambda self, path, body: [
+        {"delta": {"type": "deposit", "usdc": "100"}},
+        {"delta": {"type": "send", "user": "0xme", "destination": "0x2000", "token": "USDC", "amount": "15.0", "fee": "1.0", "feeToken": "USDC"}},
+        {"delta": {"type": "withdraw", "usdc": "24.0", "fee": "1.0"}},
+    ]})()
+    assert b.net_deposits() == pytest.approx(100 - 16 - 25)
 
 
 def test_owner_can_ask_for_a_review_through_the_api(stack, monkeypatch):
@@ -2962,3 +3031,25 @@ def test_earned_risk_uses_the_wider_limits_in_the_overlay(stack, monkeypatch):
     assert normal <= 1.0 + 1e-9  # inside the normal 1.0 beta cap
     assert boosted == pytest.approx(min(3 * normal, 2.0), rel=0.02)  # 150% vs 50% target: 3x, up to the 2.0 cap
     assert boosted > 2 * normal
+
+
+def test_a_trim_that_rounds_below_the_exchange_minimum_is_rounded_up_not_rejected():
+    """ZEC's size step is 0.01 (about $8): an $11.70 trim used to round to $8, fail the $10 minimum and retry every minute."""
+    import types
+
+    from hyperbot.exchange import HyperliquidBroker
+
+    b = HyperliquidBroker.__new__(HyperliquidBroker)
+    b.s = types.SimpleNamespace(live_slippage=0.01, taker_fee=0.00045)
+    b._sz_decimals = {"ZEC": 2}
+    b.mids = lambda: {"ZEC": 800.0}
+    b.account = lambda: types.SimpleNamespace(positions={"ZEC": types.SimpleNamespace(size=-0.05)})
+    sent = []
+    ok = {"status": "ok", "response": {"data": {"statuses": [{"filled": {"totalSz": "0.02", "avgPx": "800"}}]}}}
+    b.exchange = types.SimpleNamespace(market_close=lambda coin, sz=None, slippage=0: (sent.append(sz), ok)[1],
+                                       market_open=lambda coin, is_buy, sz, px, slip: (sent.append(sz), ok)[1])
+    b.market("ZEC", 0.0146, reduce_only=True)  # $11.70 of a $40 short
+    assert sent[-1] == 0.02  # rounded up to the step that clears $10, not down to 0.01
+    b.account = lambda: types.SimpleNamespace(positions={"ZEC": types.SimpleNamespace(size=-0.012)})
+    b.market("ZEC", 0.0115, reduce_only=True)
+    assert sent[-1] == 0.01  # never past the whole position

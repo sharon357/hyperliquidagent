@@ -230,6 +230,7 @@ class MarketWatcher:
         except Exception:
             self.winners_seen = set()  # (coin, kind) -> (when, size) last journalled
         self.spent = (getattr(getattr(pilot, "runner", None), "state", {}) or {}).get("watcher", {}).get("spent") or {"day": "", "usd": 0.0}
+        self.last_review_at = 0.0  # when the watcher last started a review (pacing)
         self.coins: list[str] = []
         self._positions: dict = {}
         self._positions_at = 0.0
@@ -775,6 +776,14 @@ class MarketWatcher:
             if ev.get("acted"):
                 self.last_event[key] = now
                 continue
+            fast = ev["kind"] in ("winner", "sprint_against")
+            gap = 60 * (self.s.watch_review_gap_fast_min if fast else self.s.watch_review_gap_min)
+            if worth and best is None and affordable and now - self.last_review_at < gap:
+                # Paced: a review started a few minutes ago. Keep the event (it is looked at again in a minute and
+                # gets its review once the gap has passed, if it still stands) rather than rewriting the book again.
+                ev["paced"] = True
+                self.last_event[key] = now - quiet + 60
+                continue
             if worth:
                 # Whether it gets the review or is folded into the one that does (or the budget is spent), an
                 # event that deserved a review starts its quiet period: no repeat every second.
@@ -803,6 +812,7 @@ class MarketWatcher:
                 f"{self.s.watch_act_hours:g}h. Decide what the freed capital should do and whether the rest of the book is still right"
             )
             self.log(f"watcher: told the manager it closed {', '.join(e['coin'] for e in done)}")
+            self.last_review_at = now
             self.wake.set()
             return done[0]
         if best:
@@ -813,6 +823,7 @@ class MarketWatcher:
                 + (f". Also: {'; '.join(others)}" if others else "")
             )
             self.log(f"watcher: waking the manager: {best['what']}")
+            self.last_review_at = now
             self.wake.set()
         return best
 

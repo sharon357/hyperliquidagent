@@ -431,7 +431,12 @@ class HyperliquidBroker(Broker):
                 if d.get("token", "USDC") != "USDC":
                     continue
                 amount = float(d.get("amount") or d.get("usdc") or 0)
-                total += amount if str(d.get("destination", "")).lower() == me else -amount
+                if str(d.get("destination", "")).lower() == me:
+                    total += amount
+                else:
+                    # The sender also pays the transfer fee (in USDC when feeToken says so): money out, not a loss.
+                    fee = float(d.get("fee") or 0) if str(d.get("feeToken") or "USDC") == "USDC" else 0.0
+                    total -= amount + fee
         self._deposit_cache = (time.time(), total)
         return total
 
@@ -513,17 +518,24 @@ class HyperliquidBroker(Broker):
         if sz <= 0:
             return Fill(False, coin, error="size rounds to zero")
         sign = 1.0 if delta_units > 0 else -1.0
-        if not reduce_only:
-            # Hyperliquid checks its $10 minimum at the order's limit price, which sits `live_slippage` away from
-            # the mid (below it for a sell), so a $10.05 add counts as about $9.55 and is rejected: round such an
-            # order up to the next size step that clears the minimum.
-            mid = (self.mids() or {}).get(coin)
-            if mid:
-                step = 10 ** -self._sz_decimals.get(coin, 4)
-                floor_px = mid * (1 - self.s.live_slippage) if delta_units < 0 else mid
-                need = 10.0 / floor_px
-                if sz < need <= sz * 1.25:  # only nudge orders that are just short, never resize a real decision
-                    sz = round(math.ceil(need / step) * step, self._sz_decimals.get(coin, 4))
+        # Hyperliquid checks its $10 minimum at the order's limit price, which sits `live_slippage` away from the mid
+        # (below it for a sell), so a $10.05 order counts as about $9.55 and is rejected; and a coarse size step
+        # (ZEC: 0.01, about $8) can round an $11.70 trim down to $8. Round such an order up to the next size step
+        # that clears the minimum: an add only when it is just short (never resize a real decision), a reduction
+        # further (trimming a little more is the safe direction), but never past the whole position.
+        mid = (self.mids() or {}).get(coin)
+        if mid:
+            dec = self._sz_decimals.get(coin, 4)
+            step = 10 ** -dec
+            floor_px = mid * (1 - self.s.live_slippage) if delta_units < 0 else mid
+            need = 10.0 / floor_px
+            if sz < need <= sz * (1.6 if reduce_only else 1.25):
+                bigger = round(math.ceil(need / step) * step, dec)
+                if reduce_only:
+                    pos = self.account().positions.get(coin)
+                    held = abs(pos.size) if pos else 0.0
+                    bigger = min(bigger, round(held, dec)) if held else bigger
+                sz = bigger
         if reduce_only:
             res = self.exchange.market_close(coin, sz=sz, slippage=self.s.live_slippage)
         else:

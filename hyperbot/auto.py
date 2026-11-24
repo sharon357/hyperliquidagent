@@ -744,6 +744,29 @@ class PortfolioRunner:
             t.setdefault("sprint_keys", []).append(key)
             t["sprint_confirmed"] = bool(state.get(key, {}).get("confirmed"))
 
+    def _note_side(self, coin: str, pos) -> None:
+        """Remember each coin's last side and when it was exited, for the direction lock."""
+        sides = self.state.setdefault("sides", {})
+        if pos is not None and pos.size:
+            sides[coin] = {"side": 1 if pos.size > 0 else -1, "exited": None}
+        elif coin in sides and sides[coin].get("exited") is None:
+            sides[coin] = {**sides[coin], "exited": time.time()}
+
+    def flip_locked(self, coin: str, sign: int, cur: float) -> str:
+        """Why `sign` may not be taken on `coin` now ("" if it may). The opposite of the side last held is barred
+        while that side is still open (it is closed, not flipped) and for `flip_lock_hours` after it was exited."""
+        hours = self.s.flip_lock_hours
+        last = self.state.get("sides", {}).get(coin)
+        if hours <= 0 or not sign or not last or last.get("side") != -sign:
+            return ""
+        word = "short" if sign < 0 else "long"
+        if cur and np.sign(cur) == last["side"]:
+            return f"direction lock: closing the {'long' if last['side'] > 0 else 'short'} instead of flipping; {word} allowed {hours:g}h after the exit"
+        left = hours * 3600 - (time.time() - float(last.get("exited") or 0))
+        if left > 0:
+            return f"direction lock: no {word} for another {left / 60:.0f} min (the opposite side was exited recently)"
+        return ""
+
     def _update_risk_boost(self, acct) -> None:
         """Earned risk: on while the open book is at least `risk_boost_on_profit_pct` of equity in profit and the
         account is less than `risk_boost_max_drawdown_pct` below its peak; off as soon as the open book is not in
@@ -971,6 +994,10 @@ class PortfolioRunner:
                     blocked.pop(coin)
             if sign and self.cooling(coin) == sign:
                 frac, sign = 0.0, 0  # stopped out on this side recently: a new playbook does not lift this
+            lock = self.flip_locked(coin, sign, cur)
+            if lock:
+                frac, sign = 0.0, 0  # no reversal: close (or stay flat) and wait out the lock
+                t = {**t, "parts": list(t["parts"]) + [lock]}
             ended = t.get("sprint_ended")
             if ended:
                 # The sprint's tight stop goes; the base trade's own trail (saved when the sprint began) comes back.
@@ -1014,6 +1041,8 @@ class PortfolioRunner:
             applied[coin] = int(np.sign(now.size)) if now else 0
             if applied[coin] == 0 and not blocked.get(coin):
                 applied.pop(coin)
+            if not self.executor.dry_run:
+                self._note_side(coin, now)
             results.append({"coin": coin, "target_fraction": round(frac, 3), "status": res.get("status"), "signals": t["parts"]})
         _write(self.path, self.state)
         return results
@@ -1039,6 +1068,8 @@ Be decisive. Do not pad a decision with reasons to be smaller, do not treat an e
 There is no preferred market. BTC, ETH and SOL are in the scorecard because they are the most liquid, not because they are the right answer, and for a small account chasing growth they often are not: their daily ranges are small. Compare candidates on what they can earn for this account: expected move (`coin_daily_vol_pct`, `atr_pct`, recent returns), strength of evidence (`psr`, `dsr`, folds), and whether the minimum order lets you hold a meaningful position. Pick a major only when it wins on those terms.
 
 Earned risk: while the open book is at least 0.5% of equity in profit and the account is under 20% below its peak, the engine widens the volatility target to 150% and the net beta cap to 2.0 by itself (shown as `risk_boost` in the overlay report in `get_playbook`), and narrows them again as soon as the open book is not in profit. So a winning, trending book is allowed to grow; a losing one is not.
+
+Direction lock (in code): once a coin's position on one side has been exited, by a stop, a trail, the watcher or your own playbook, the engine will not open the opposite side on that coin for the next few hours (`direction_locks` in `get_playbook` shows which and for how long); a playbook that asks for the opposite side while the old one is still open closes it instead of flipping. The live record behind it: the costliest day so far was a short book squeezed, flipped long near the top within minutes, then flipped again, paying fees and slippage each time. So do not try to catch both sides of a whipsaw: when a thesis breaks, step aside, and use the time on other coins. Likewise, the watcher paces the reviews it starts; a quiet half hour is not a reason to rewrite the book.
 
 Ways to take risk intelligently, all available to you:
 - Copy trades. The owner wants at least one copy-traded position on at all times, and more when the evidence is good. The code watches two groups of Hyperliquid wallets and reads their positions every minute: consistent winners (up over the day, week, month and all time) and wallets winning big today whatever their record (day traders on a run; market makers excluded). You are called (a) with a copy signal when one that is also up over the last hour opens or adds to a position on one of our coins, and (b) with the roster of what the winners hold right now whenever no copy leg is live. `get_market_pulse` shows the roster, the recent signals and the ledger, which scores every signal after 15 minutes, 1 hour and 4 hours net of costs. A winner's position is a lead, not a reason: check the coin yourself before copying (order flow and book in `get_market_pulse`, trend and signals with `research_coin`, news and sentiment with `search_news` and `get_trending`, how many winners agree, and whether their leverage is sane) and copy the ones that hold up; when none of the candidates does, say why and wait for the next. Copy with an allocation `copy_long` / `copy_short` on interval 1h with `copy_wallet` set to the address and a stop of your own; it holds while that wallet holds, never enters while the wallet is flat or on the other side, and exits once the wallet closes, flips or cuts below 30% of its largest size. A copy leg is one-shot: once it has exited it stays out while it is in the playbook, so drop finished copy legs (to copy the same wallet and coin again, drop it in one rewrite and add it back in a later one). Size a copy like a real bet, not a token one, and when a copy turns into a winner, press it with a sprint like any other. The playbook holds at most 8 allocations and keeps the first 8: to make room for a copy, decide which existing leg to drop and list the legs you keep first. Let the ledger tell you over time how hard to lean on copying. The kill switch watches copy legs like every other strategy. This section applies only while `get_market_pulse` shows `copy_trading`.
@@ -1582,6 +1613,10 @@ class PortfolioAgent(TradingAgent):
                 c: {"side": "long" if self.runner.cooling(c) > 0 else "short", "hours_left": round((v["until"] - time.time()) / 3600, 1)}
                 for c, v in list(self.runner.state.get("cooldown", {}).items())
                 if self.runner.cooling(c)
+            },
+            "direction_locks": {
+                c: why for c in sorted(self.runner.state.get("sides", {}))
+                for why in [self.runner.flip_locked(c, -int(self.runner.state["sides"][c].get("side") or 0), 0.0)] if why
             },
             "trailing_stops": self.runner.state.get("trail", {}),
             "day_sleeve_today": (

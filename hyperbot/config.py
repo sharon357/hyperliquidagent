@@ -71,6 +71,9 @@ class Settings:
     default_stop_loss_pct: float = 3.0
     max_stop_loss_pct: float = 10.0
     rebalance_band: float = 0.20  # ignore resizes smaller than 20 % of the position (HL_REBALANCE_BAND)
+    # Direction lock: once the autopilot has exited a side on a coin, it may not take the opposite side for this many
+    # hours (0 = off). Live record: flipping short -> long -> short inside an hour cost the most of any day.
+    flip_lock_hours: float = 3.0
     require_stop: bool = True  # every position must carry a stop-loss
     bank_fraction: float = 0.5  # share of every position closed when the profit target is hit (1 = close everything)
     day_intervals: list[str] = field(default_factory=list)  # candle sizes that make up the day-trading sleeve, e.g. ['15m']
@@ -163,6 +166,11 @@ class Settings:
     watch_act_hours: float = 4.0  # how long that side stays shut afterwards
     watch_act_max_per_day: int = 12  # most such closes per UTC day, all coins together (room for a market-wide crash)
     watch_act_max_per_coin: int = 2  # most such closes per coin per UTC day (stops a bad feed on one coin from looping)
+    # Pacing: the least time between two reviews the watcher starts. Winners and running sprints are time-critical
+    # and use the short gap; everything else (flow, squeezes, copy signals) the long one. What the code itself did
+    # (a cut or a close) is always reported at once.
+    watch_review_gap_min: float = 12.0
+    watch_review_gap_fast_min: float = 4.0
 
     # --- autopilot research
     research_days: float = 180.0
@@ -235,6 +243,7 @@ def load_settings(env_file: str | None = None) -> Settings:
         default_stop_loss_pct=_float("HL_DEFAULT_STOP_LOSS_PCT", d.default_stop_loss_pct),
         max_stop_loss_pct=_float("HL_MAX_STOP_LOSS_PCT", d.max_stop_loss_pct),
         rebalance_band=_float("HL_REBALANCE_BAND", d.rebalance_band),
+        flip_lock_hours=min(max(_float("HL_FLIP_LOCK_HOURS", d.flip_lock_hours), 0.0), 48.0),
         require_stop=_bool("HL_REQUIRE_STOP", d.require_stop),
         default_trail_mult=_float("HL_DEFAULT_TRAIL_MULT", d.default_trail_mult),
         max_trail_pct=_float("HL_MAX_TRAIL_PCT", d.max_trail_pct),
@@ -314,6 +323,8 @@ def load_settings(env_file: str | None = None) -> Settings:
         watch_act_hours=min(max(_float("HL_WATCH_ACT_HOURS", d.watch_act_hours), 0.0), 48.0),
         watch_act_max_per_day=int(max(_float("HL_WATCH_ACT_MAX_PER_DAY", d.watch_act_max_per_day), 0)),
         watch_act_max_per_coin=int(max(_float("HL_WATCH_ACT_MAX_PER_COIN", d.watch_act_max_per_coin), 0)),
+        watch_review_gap_min=min(max(_float("HL_WATCH_REVIEW_GAP_MIN", d.watch_review_gap_min), 0.0), 240.0),
+        watch_review_gap_fast_min=min(max(_float("HL_WATCH_REVIEW_GAP_FAST_MIN", d.watch_review_gap_fast_min), 0.0), 240.0),
         research_days=_float("HL_RESEARCH_DAYS", d.research_days),
         # the day sleeve's candle sizes are researched too
         research_intervals=list(dict.fromkeys([i.strip() for i in os.getenv("HL_RESEARCH_INTERVALS", "1h,4h").split(",") if i.strip()] + _day)),
