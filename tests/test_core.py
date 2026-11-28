@@ -3078,3 +3078,15 @@ def test_bank_and_stop_closes_everything_once_and_parks_until_the_owner_resumes(
 
     ex.risk.resume(broker.account().equity)  # the owner comes back
     assert pilot._bank_and_stop() is False  # the same target does not fire again
+
+
+def test_sprints_on_smaller_coins_risk_less_and_need_a_bigger_head_start(stack):
+    from hyperbot.config import sprint_max_risk, sprint_min_profit
+
+    s, *_ = stack
+    assert sprint_max_risk(s, "BTC") == s.sprint_risk_pct == 3.0
+    assert sprint_max_risk(s, "SEI") == 1.5
+    assert sprint_min_profit(s, "ETH") == 1.0
+    assert sprint_min_profit(s, "SEI") == 2.0
+    s.sprint_risk_pct = 1.0  # the alt cap never raises a lower owner limit
+    assert sprint_max_risk(s, "SEI") == 1.0

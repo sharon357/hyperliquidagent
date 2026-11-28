@@ -102,6 +102,11 @@ class Settings:
     sprint_total_risk_pct: float = 9.0  # all sprints together (three at 3%)
     sprint_max_stop_pct: float = 3.0  # a sprint's stop must be at least this tight
     sprint_min_profit_pct: float = 1.0  # only on a same-side position already this far in profit
+    # Smaller coins reverse faster and a sprint buys far more of them per dollar of risk (live: a 1.4x-of-equity SEI
+    # press reversed in 13 minutes). Outside these majors a sprint risks less and needs a bigger head start.
+    sprint_majors: list[str] = field(default_factory=lambda: ["BTC", "ETH", "SOL"])
+    sprint_alt_risk_pct: float = 1.5
+    sprint_alt_min_profit_pct: float = 2.0
     sprint_max_hours: float = 24.0
     # While a sprint runs, the exchange stop is a backstop this many sprint-stops from its start (for outages);
     # the sprint's own stop is enforced by code and trims only the sprint, the base keeps its own stop.
@@ -269,6 +274,9 @@ def load_settings(env_file: str | None = None) -> Settings:
         sprint_total_risk_pct=min(max(_float("HL_SPRINT_TOTAL_RISK_PCT", d.sprint_total_risk_pct), 0.1), 20.0),
         sprint_max_stop_pct=min(max(_float("HL_SPRINT_MAX_STOP_PCT", d.sprint_max_stop_pct), 0.2), 10.0),
         sprint_min_profit_pct=max(_float("HL_SPRINT_MIN_PROFIT_PCT", d.sprint_min_profit_pct), 0.0),
+        sprint_majors=[c.strip().upper() for c in os.getenv("HL_SPRINT_MAJORS", ",".join(d.sprint_majors)).split(",") if c.strip()],
+        sprint_alt_risk_pct=min(max(_float("HL_SPRINT_ALT_RISK_PCT", d.sprint_alt_risk_pct), 0.1), 10.0),
+        sprint_alt_min_profit_pct=max(_float("HL_SPRINT_ALT_MIN_PROFIT_PCT", d.sprint_alt_min_profit_pct), 0.0),
         sprint_max_hours=min(max(_float("HL_SPRINT_MAX_HOURS", d.sprint_max_hours), 0.5), 168.0),
         sprint_backstop_mult=min(max(_float("HL_SPRINT_BACKSTOP_MULT", d.sprint_backstop_mult), 1.5), 10.0),
         sprint_min_gain_x_fees=max(_float("HL_SPRINT_MIN_GAIN_X_FEES", d.sprint_min_gain_x_fees), 1.0),
@@ -335,3 +343,13 @@ def load_settings(env_file: str | None = None) -> Settings:
     )
     s.ensure_dirs()
     return s
+
+
+def sprint_min_profit(s: "Settings", coin: str) -> float:
+    """How far in profit a position on `coin` must be before a sprint may start."""
+    return s.sprint_min_profit_pct if coin in s.sprint_majors else max(s.sprint_min_profit_pct, s.sprint_alt_min_profit_pct)
+
+
+def sprint_max_risk(s: "Settings", coin: str) -> float:
+    """The most of equity a sprint on `coin` may risk."""
+    return s.sprint_risk_pct if coin in s.sprint_majors else min(s.sprint_risk_pct, s.sprint_alt_risk_pct)

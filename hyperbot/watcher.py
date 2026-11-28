@@ -33,6 +33,7 @@ from typing import Callable
 import numpy as np
 import requests
 
+from .config import sprint_min_profit
 from .recorder import BINANCE_BOOK_URL, BINANCE_MARKET_URL, WS_URL, binance_symbol
 from .risk import AICostLedger, utc_now
 
@@ -601,7 +602,7 @@ class MarketWatcher:
             profit_pct = side * (px / pos.entry_px - 1) * 100
             active = [k for k, v in sprints.items() if k.split("|")[0] == coin and v.get("on") and not v.get("cut") and not v.get("done")]
             if not active:
-                if profit_pct >= self.s.sprint_min_profit_pct:
+                if profit_pct >= sprint_min_profit(self.s, coin):
                     out.append({
                         "kind": "winner", "coin": coin, "profit_pct": round(profit_pct, 2), "position_usd": round(pos.notional, 2),
                         "entry_px": pos.entry_px, "price": px, "always_review": True, "at_stake_usd": round(abs(pos.notional) * profit_pct / 100, 2),
