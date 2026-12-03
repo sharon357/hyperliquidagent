@@ -994,28 +994,24 @@ class PortfolioRunner:
                     blocked.pop(coin)
             if sign and self.cooling(coin) == sign:
                 frac, sign = 0.0, 0  # stopped out on this side recently: a new playbook does not lift this
-<<<<<<< HEAD
-            target_usd = frac * acct.equity if sign else 0.0
-            # Enforce the exchange minimum for every active coin-level target.
-            # The risk manager still applies all position and leverage limits.
-            if sign and 0 < abs(target_usd) < self.s.min_order_usd:
-                target_usd = sign * self.s.min_order_usd
-
-=======
             lock = self.flip_locked(coin, sign, cur)
             if lock:
-                frac, sign = 0.0, 0  # no reversal: close (or stay flat) and wait out the lock
+                frac, sign = 0.0, 0
                 t = {**t, "parts": list(t["parts"]) + [lock]}
             ended = t.get("sprint_ended")
             if ended:
-                # The sprint's tight stop goes; the base trade's own trail (saved when the sprint began) comes back.
                 before = t.get("sprint_trail_before")
                 if before:
                     self.state.setdefault("trail", {})[coin] = dict(before)
                 else:
                     self.state.get("trail", {}).pop(coin, None)
                 self.state.get("sprint_end_pending", {}).pop(coin, None)
->>>>>>> upstream/main
+
+            target_usd = frac * acct.equity if sign else 0.0
+            # Enforce the exchange minimum for every active coin-level target.
+            # The risk manager still applies all position and leverage limits.
+            if sign and 0 < abs(target_usd) < self.s.min_order_usd:
+                target_usd = sign * self.s.min_order_usd
             res = self.executor.set_target(
                 coin,
                 target_usd,
