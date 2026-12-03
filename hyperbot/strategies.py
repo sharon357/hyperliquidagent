@@ -253,7 +253,27 @@ class Ensemble(Strategy):
         return sized.where(votes.abs() >= p["min_agreement"], 0.0).fillna(0.0)
 
 
-DISCRETIONARY = ("hold_long", "hold_short")
+DISCRETIONARY = ("hold_long", "hold_short", "copy_long", "copy_short")
+
+
+@register
+class CopyLong(Strategy):
+    name = "copy_long"
+    description = "Long while the followed wallet (params.wallet) is long the coin; flat once it is not. The runner reads the copy scout, not candles."
+    research = False
+
+    def signal(self, df):
+        return pd.Series(1.0, index=df.index)
+
+
+@register
+class CopyShort(Strategy):
+    name = "copy_short"
+    description = "Short while the followed wallet (params.wallet) is short the coin; flat once it is not. The runner reads the copy scout, not candles."
+    research = False
+
+    def signal(self, df):
+        return pd.Series(-1.0, index=df.index)
 
 
 @register

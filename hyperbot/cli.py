@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from typing import Optional
 
 import pandas as pd
@@ -696,6 +697,35 @@ def mcp():
 
 
 @app.command()
+def record(
+    coins: str = typer.Option("BTC,ETH,SOL,HYPE,XRP,DOGE,SUI,ZEC", "--coins", help="Comma-separated perps to record"),
+    out: Path = typer.Option(Path("data/book"), "--out", help="Folder for the hourly .jsonl.gz files"),
+    levels: int = typer.Option(20, "--levels", help="Order-book levels kept per side (the exchange sends 20)"),
+    binance: bool = typer.Option(True, "--binance/--no-binance", help="Also record Binance futures for the same coins (blocked from US IPs)"),
+):
+    """Record the live order book and trades (public data, no key, no trading) for order-book research."""
+    from .recorder import record as run_recorder
+
+    names = [c.strip() for c in coins.split(",") if c.strip()]
+    try:
+        run_recorder(names, out, levels=levels, log=console.log, binance=binance)
+    except KeyboardInterrupt:
+        console.log("stopped")
+
+
+@app.command("export-book")
+def export_book(
+    src: Path = typer.Option(Path("data/book"), "--src", help="Folder the recorder writes to"),
+    dst: Path = typer.Option(Path("data/book_parquet"), "--dst", help="Where to write Parquet"),
+):
+    """Convert recorded order-book files to Parquet, partitioned by channel, coin and day (needs pyarrow)."""
+    from .recorder import export_parquet
+
+    n = export_parquet(src, dst, log=console.log)
+    console.print(f"wrote {n} Parquet files under {dst}")
+
+
+@app.command()
 def api(
     host: str = typer.Option("127.0.0.1", "--host", help="Use 0.0.0.0 to accept remote connections (needs HL_API_TOKEN)"),
     port: int = typer.Option(8787, "--port"),
@@ -732,6 +762,13 @@ def serve(
     import threading
     import time
 
+    if os.getenv("HL_ROLE", "").strip().lower() == "recorder":
+        # The same image runs the order-book recorder as its own service (no key, no trading).
+        from .recorder_service import run as run_recorder_service
+
+        run_recorder_service(log=console.log)
+        return
+
     import uvicorn
 
     from .api import create_app
@@ -745,7 +782,18 @@ def serve(
         console.print("[red]Refusing to listen on a public address without HL_API_TOKEN set.[/red]")
         raise typer.Exit(2)
     _banner(s, False)
-    _, executor = _stack(s, False, live)
+    # Hyperliquid's API has short outages (HTTP 5xx, timeouts). Starting during one used to crash the
+    # process; wait it out instead. Positions keep their exchange-side stops meanwhile.
+    for attempt in range(1, 31):
+        try:
+            _, executor = _stack(s, False, live)
+            break
+        except Exception as e:
+            wait_s = min(5 * attempt, 60)
+            console.print(f"[yellow]start-up attempt {attempt} failed ({type(e).__name__}: {str(e)[:120]}); retrying in {wait_s}s[/yellow]")
+            time.sleep(wait_s)
+    else:
+        raise typer.Exit(1)
     use_llm = not no_llm and bool(s.llm_api_key)
     if not use_llm:
         console.print("Strategies are picked by the built-in rule (no LLM key, or --no-llm).")
@@ -753,6 +801,15 @@ def serve(
     pilot = AutoPilot(s, executor, use_llm, parse_duration(review_every), parse_duration(research_every), console.log, lock=lock)
     service = Service(s, executor=executor, runner=pilot.runner, lock=lock)
     wait = parse_duration(tick)
+    wake = threading.Event()  # the watcher sets it to run a tick at once instead of at the next interval
+    if s.watch and use_llm and not executor.dry_run:
+        from .watcher import MarketWatcher
+
+        pilot.runner.watcher = MarketWatcher(s, pilot, wake, console.log).start()  # the manager reads its market pulse
+        if s.copy:
+            from .copytrade import CopyScout
+
+            pilot.runner.copy = CopyScout(s, pilot, console.log).start()  # copy-trade signals and their ledger
 
     def loop():
         while True:
@@ -768,9 +825,24 @@ def serve(
                 )
             except Exception as e:  # keep the API up and try again next tick
                 console.log(f"autopilot tick failed ({type(e).__name__}): {e}")
-            time.sleep(wait)
+            last_tick[0] = time.time()
+            wake.wait(wait)
+            wake.clear()
+
+    last_tick = [0.0]  # when the last tick finished (0 = the first has not yet: start-up research can be long)
+
+    def watchdog():
+        # A tick that never returns (a network call stuck with the trading lock held) froze the bot for hours
+        # while the process looked alive. If no tick has finished for 30 minutes, exit so Railway restarts us;
+        # the exchange stops stay in place meanwhile and state reloads from disk.
+        while True:
+            time.sleep(60)
+            if last_tick[0] and time.time() - last_tick[0] > 1800:
+                console.log("watchdog: no autopilot tick has finished for 30 minutes; exiting so the service restarts")
+                os._exit(3)
 
     threading.Thread(target=loop, daemon=True, name="autopilot").start()
+    threading.Thread(target=watchdog, daemon=True, name="watchdog").start()
     port = port or int(os.getenv("PORT", "8787"))
     console.print(f"API on http://{host}:{port} (token {'required' if token else 'not set: localhost only'}); autopilot ticking every {tick}")
     uvicorn.run(create_app(service, token=token), host=host, port=port, log_level="warning")

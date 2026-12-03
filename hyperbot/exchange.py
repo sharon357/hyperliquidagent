@@ -377,8 +377,11 @@ class HyperliquidBroker(Broker):
         wallet = eth_account.Account.from_key(settings.private_key)
         # With an API (agent) wallet the key signs for the main account's address.
         self.address = settings.account_address or wallet.address
-        self.info = Info(settings.api_url, skip_ws=True)
-        self.exchange = Exchange(wallet, settings.api_url, account_address=self.address)
+        # The SDK's default is no timeout at all: one stalled request then blocks the whole bot forever while it
+        # holds the trading lock (it froze for hours this way). Every call now fails after 20s and is retried
+        # on the next tick instead.
+        self.info = Info(settings.api_url, skip_ws=True, timeout=20)
+        self.exchange = Exchange(wallet, settings.api_url, account_address=self.address, timeout=20)
         universe = self.info.meta()["universe"]
         self._sz_decimals = {a["name"]: int(a["szDecimals"]) for a in universe}
         self._max_leverage = {a["name"]: int(a.get("maxLeverage", 1)) for a in universe}
@@ -428,7 +431,12 @@ class HyperliquidBroker(Broker):
                 if d.get("token", "USDC") != "USDC":
                     continue
                 amount = float(d.get("amount") or d.get("usdc") or 0)
-                total += amount if str(d.get("destination", "")).lower() == me else -amount
+                if str(d.get("destination", "")).lower() == me:
+                    total += amount
+                else:
+                    # The sender also pays the transfer fee (in USDC when feeToken says so): money out, not a loss.
+                    fee = float(d.get("fee") or 0) if str(d.get("feeToken") or "USDC") == "USDC" else 0.0
+                    total -= amount + fee
         self._deposit_cache = (time.time(), total)
         return total
 
@@ -511,10 +519,29 @@ class HyperliquidBroker(Broker):
         self._leverage_set = {x for x in self._leverage_set if x[0] != coin} | {(coin, lev)}
 
     def market(self, coin: str, delta_units: float, reduce_only: bool = False) -> Fill:
+        self._orders_changed()
         sz = self._round_size(coin, delta_units)
         if sz <= 0:
             return Fill(False, coin, error="size rounds to zero")
         sign = 1.0 if delta_units > 0 else -1.0
+        # Hyperliquid checks its $10 minimum at the order's limit price, which sits `live_slippage` away from the mid
+        # (below it for a sell), so a $10.05 order counts as about $9.55 and is rejected; and a coarse size step
+        # (ZEC: 0.01, about $8) can round an $11.70 trim down to $8. Round such an order up to the next size step
+        # that clears the minimum: an add only when it is just short (never resize a real decision), a reduction
+        # further (trimming a little more is the safe direction), but never past the whole position.
+        mid = (self.mids() or {}).get(coin)
+        if mid:
+            dec = self._sz_decimals.get(coin, 4)
+            step = 10 ** -dec
+            floor_px = mid * (1 - self.s.live_slippage) if delta_units < 0 else mid
+            need = 10.0 / floor_px
+            if sz < need <= sz * (1.6 if reduce_only else 1.25):
+                bigger = round(math.ceil(need / step) * step, dec)
+                if reduce_only:
+                    pos = self.account().positions.get(coin)
+                    held = abs(pos.size) if pos else 0.0
+                    bigger = min(bigger, round(held, dec)) if held else bigger
+                sz = bigger
         if reduce_only:
             res = self.exchange.market_close(coin, sz=sz, slippage=self.s.live_slippage)
         else:
@@ -536,6 +563,7 @@ class HyperliquidBroker(Broker):
         return fill
 
     def close(self, coin: str) -> Fill:
+        self._orders_changed()
         pos = self.account().positions.get(coin)
         if not pos:
             return Fill(False, coin, error="no position")
@@ -543,6 +571,7 @@ class HyperliquidBroker(Broker):
         return self._parse(coin, res, -1.0 if pos.size > 0 else 1.0)
 
     def set_protection(self, coin: str, stop_px: float | None, tp_px: float | None) -> list[str]:
+        self._orders_changed()
         pos = self.account().positions.get(coin)
         if not pos:
             return ["no position to protect"]
@@ -570,9 +599,24 @@ class HyperliquidBroker(Broker):
                         errors.append(f"{kind}: {st['error']}")
         return errors
 
+    def _open_orders(self) -> list[dict]:
+        """All open orders (every coin, one request), cached for a few seconds and dropped after any order change.
+
+        `frontendOpenOrders` costs 20 request weight; reading it per coin, twice per tick, was a large part of
+        the bot's request budget."""
+        cached = getattr(self, "_oo_cache", None)
+        if cached and time.time() - cached[0] < 10:
+            return cached[1]
+        orders = self.info.frontend_open_orders(self.address)
+        self._oo_cache = (time.time(), orders)
+        return orders
+
+    def _orders_changed(self) -> None:
+        self._oo_cache = None
+
     def get_protection(self, coin: str) -> dict:
         out: dict = {}
-        for o in self.info.frontend_open_orders(self.address):
+        for o in self._open_orders():
             if o.get("coin") != coin or not o.get("isTrigger"):
                 continue
             key = "stop_px" if "Stop" in str(o.get("orderType", "")) else "tp_px"
@@ -581,10 +625,13 @@ class HyperliquidBroker(Broker):
 
     def cancel_all(self, coin: str) -> int:
         n = 0
-        for o in self.info.frontend_open_orders(self.address):
-            if o.get("coin") == coin:
-                self.exchange.cancel(coin, o["oid"])
-                n += 1
+        try:
+            for o in self.info.frontend_open_orders(self.address):  # fresh, never cached: we act on it
+                if o.get("coin") == coin:
+                    self.exchange.cancel(coin, o["oid"])
+                    n += 1
+        finally:
+            self._orders_changed()
         return n
 
 
