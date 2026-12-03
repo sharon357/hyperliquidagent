@@ -201,6 +201,29 @@ Eight rules were added from Quantpedia, Quant Memo, the awesome-systematic-tradi
 | `rsi2_pullback` | Buy a very oversold 2-period RSI in an uptrend, and the mirror image | Mildly positive at 4h |
 | `session_window`, `opening_range`, `mtf_macd`, `atr_bands`, `ibs_reversion` | Time-of-day, opening-range, multi-timeframe MACD and two mean-reversion rules | Lost on nearly every coin at every timeframe; not researched or traded by the autopilot |
 
+## Order-book watcher
+
+`hyperbot serve` runs a watcher next to the autopilot. It streams Hyperliquid's best bid and ask and, when the server can reach it, Binance futures quotes and liquidations for the coins in play, and checks every open position once a second.
+
+- **A move of `HL_WATCH_ACT_MOVE_PCT` (default 0.7%) against a trend trade within `HL_WATCH_WINDOW_S` (30 s), seen on every streaming venue:** the watcher closes the position itself, keeps that side shut for `HL_WATCH_ACT_HOURS` (4), and wakes the AI to say what it did. At most `HL_WATCH_ACT_MAX_PER_COIN` (2) such closes per coin and `HL_WATCH_ACT_MAX_PER_DAY` (12) in all per UTC day. It never opens or adds.
+- **The same move against a position that is not a trend trade, or a Binance liquidation burst against a position:** the AI is woken if the money at stake (size x move x a 50% chance it acts) is at least `HL_WATCH_VALUE_RATIO` (5) times the expected cost of a review, priced at DeepSeek's peak or off-peak rate.
+- **Smaller moves** (from `HL_WATCH_MIN_MOVE_PCT`, 0.3%) are only journalled as `watcher` entries for the next review.
+- `HL_WATCH_BUDGET_USD` (3) caps what the watcher may spend on reviews per UTC day, as a guard against a bad feed. `HL_WATCH=no` turns the watcher off; `HL_WATCH_ACT=no` keeps it from closing anything.
+
+Why these rules: 60 days of Binance 1-minute data on 8 coins, fees and slippage included (11 bp a round trip). Cutting after a 0.3-0.5% move and getting back in lost about 12 bp per event. After a 0.7% move against a position on the side of its 24-hour trend, cutting and staying out saved about 31 bp over the next hour and 61 bp over four, on all 8 coins and in both halves of the period; for positions not aligned with the trend it was worth nothing. Waiting three minutes before acting cost about 0.1 bp. Given the same events with coin and date hidden, DeepSeek (deepseek-flash) mostly held and scored about zero, while the fixed rule scored +22 bp per event, so the code acts and the AI is informed. The period was mostly a falling market.
+
+The `review_now` operation (API and MCP) asks the AI for a review at the next tick, at most once every 10 minutes.
+
+### Order-book recorder
+
+`hyperbot record` saves the same feeds for research: Hyperliquid best bid/ask (every block, about 70 ms), 20-level depth (snapshot plus diffs about every 0.5 s) and trades; Binance USDT-M futures best bid/ask (sampled every 100 ms), top 5 levels, trades, liquidations and mark/index/funding once a second. It needs no key and places no orders. Wallet addresses in the trade feed are dropped.
+
+- Output: one gzip JSON-lines file per UTC hour, `data/book/<YYYYMMDD>/<HH>.jsonl.gz`, about 0.6 GB a day for 8 coins. The record formats are documented at the top of `hyperbot/recorder.py`. A `gap` record marks every reconnect.
+- `--coins` picks the coins (default BTC, ETH, SOL, HYPE, XRP, DOGE, SUI, ZEC), `--no-binance` skips Binance (it blocks US IP addresses).
+- `hyperbot export-book --dst data/book_parquet` converts the finished hours to Parquet, partitioned as `<channel>/coin=<coin>/date=<YYYYMMDD>/data.parquet` (needs `pip install pyarrow`). Best bid/ask comes out as `b_px, b_sz, a_px, a_sz` columns; depth levels are kept as JSON text.
+- Run it on an always-on, cheap CPU machine. It uses about 5 MB of memory and a few percent of one core. A file cut short by a crash is read up to the damage.
+- Historical Binance order-book data (for example from Tardis.dev) is a paid service and is not used.
+
 ## Strategies from the best Hyperliquid wallets
 
 Forty leaderboard accounts chosen for consistency (up weeks, Sharpe, drawdown), not size, were studied from their public fills in November 2026. Their recurring behaviour was turned into three rules and walk-forward tested with costs and funding on 8 coins at 15m, 1h and 4h, and on 1,000 daily candles across 17 coins:
