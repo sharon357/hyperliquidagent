@@ -3198,3 +3198,14 @@ def test_after_a_bank_a_failed_tool_call_is_an_error_and_a_later_review_can_inst
     assert not is_error and auto.load_playbook(s) is not None and not pilot.runner.state.get("bank_retired")
     res = pilot.runner.step(auto.load_playbook(s))
     assert "BTC" in broker.account().positions, (res, auto.load_playbook(s), pilot.runner.state)  # only now does it trade
+
+
+def test_retry_note_separates_live_actions_from_failed_calls():
+    from hyperbot.agent import retry_note
+
+    acts = [{"tool": "close_position", "input": {"coin": "BTC"}, "result": {"status": "executed"}},
+            {"tool": "set_playbook", "input": {"allocations": []}, "result": {"error": "RuntimeError: disk full"}}]
+    note = retry_note("deepseek: timeout", acts)
+    assert "now live: close_position" in note and "set_playbook" not in note.split("FAILED")[0]
+    assert "FAILED and changed nothing: set_playbook" in note and "disk full" in note
+    assert "now live: nothing" in retry_note("x", [acts[1]])

@@ -138,6 +138,21 @@ def openai_tools(defs: list[dict]) -> list[dict]:
     ]
 
 
+
+def retry_note(last_error: str, actions: list) -> str:
+    """What the next model is told about a review another model abandoned: what is live, and what failed."""
+    def line(a):
+        return f"{a['tool']} {json.dumps(a['input'])[:200]}"
+
+    ok = [a for a in actions if "error" not in a.get("result", {})]
+    failed = [a for a in actions if "error" in a.get("result", {})]
+    done = "; ".join(line(a) for a in ok) or "nothing"
+    note = (f"\n\n(Another model started this review and failed partway ({last_error[:200]}). Actions it "
+            f"took that succeeded, now live: {done}.")
+    if failed:
+        note += " Calls that FAILED and changed nothing: " + "; ".join(f"{line(a)} -> {str(a['result']['error'])[:120]}" for a in failed) + "."
+    return note + " Read the account and playbook before acting again.)"
+
 class AgentError(RuntimeError):
     pass
 
@@ -447,9 +462,7 @@ class TradingAgent:
             name, kind = provider[0], provider[1]
             note = ""
             if errors:
-                done = "; ".join(f"{a['tool']} {json.dumps(a['input'])[:200]}" for a in actions) or "nothing"
-                note = (f"\n\n(Another model started this review and failed partway ({errors[-1][:200]}). Actions it "
-                        f"already took, now live: {done}. Read the account and playbook before acting again.)")
+                note = retry_note(errors[-1], actions)
             part = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "calls": 0}
             try:
                 loop = self._loop_claude if kind == "anthropic" else self._loop_openai
