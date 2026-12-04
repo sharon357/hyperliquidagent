@@ -1593,6 +1593,11 @@ class PortfolioAgent(TradingAgent):
     def tool_get_playbook(self, _: dict) -> dict:
         pb = load_playbook(self.s)
         if not pb:
+            prev = _read(Path(self.s.state_dir) / "previous_playbook.json")
+            if self.runner.state.get("bank_retired") and prev:
+                return {"playbook": None, "previous_playbook": prev,
+                        "note": "the profit-target bank closed everything and retired the playbook. The account is flat and nothing is reserved. "
+                                "previous_playbook is history, not an instruction: it trades nothing unless you write a new playbook that says so."}
             return {"playbook": None, "note": "no playbook yet: the account is flat until you set one"}
         try:
             live = {c: {"net_target_fraction": round(t["fraction"], 3), "signals": t["parts"]} for c, t in self.runner.targets(pb, commit=False).items()}
@@ -1678,6 +1683,9 @@ class PortfolioAgent(TradingAgent):
         pb, warnings = make_playbook(
             self.s, load_scorecard(self.s), a.get("allocations") or [], a.get("risk_scale", 1.0), a.get("rationale", ""), source="llm"
         )
+        # Only now does a replacement exist: lift the post-bank retirement (a failure above leaves the account flat).
+        self.runner.state.pop("bank_retired", None)
+        _write(self.runner.path, self.runner.state)
         self.journal.write("playbook", source="llm", allocations=pb["allocations"], risk_scale=pb["risk_scale"], warnings=warnings)
         if refused:
             warnings.append(f"dropped {len(refused)} copy leg(s): the copy-trade scout is not running in this process")
@@ -1729,12 +1737,15 @@ class AutoPilot:
         "the account should hold now: stay out, re-enter the same way, or take the other side. "
     )
     BANK_ASK = (
-        "Profit has been banked and capital is free. `get_playbook` shows the weights already halved by the bank: "
-        "rewriting a leg at that weight keeps the banked half banked; a larger weight buys it back, so only do that "
-        "if the leg deserves it at today's price. Decide what to do with it for the next leg toward the target. Look "
-        "across the whole universe first. Do not simply add back to positions that were just reduced: what is left of "
-        "them is still running, and re-enter a trade that was closed only if it is still among the best available at "
-        "the current price. "
+        "Profit has been banked and capital is free. The account is flat unless `get_account` shows positions. "
+        "If the bank closed everything, the old playbook was retired: `get_playbook` returns it as `previous_playbook`, "
+        "which is history, not an instruction, and nothing trades until you write a new playbook. Decide from today's "
+        "evidence: look across the whole universe, and put a coin, side and weight in the new playbook only if it is "
+        "among the best available at the current price. Re-entering what was just closed is allowed when the evidence "
+        "still holds; say what it is. Writing no allocations is a valid answer. "
+        "If only part of each position was banked, `get_playbook` shows the weights already reduced: rewriting a leg at "
+        "that weight keeps the banked share banked; a larger weight buys it back, so do that only if the leg deserves it "
+        "at today's price, and do not simply add back to positions that were just reduced. "
     )
     MOVE_ASK = (
         "Work out what drove it and whether the reasons for the open trades still hold, then decide: bank some or all "
@@ -1797,6 +1808,7 @@ class AutoPilot:
             # These closes were ours: do not let the runner read them as stop-outs or carry their stops over.
             state["applied"].clear()
             state.get("trail", {}).clear()
+            self._retire_playbook()
         state["bank_ref"] = profit + (after - equity)
         _write(self.runner.path, state)
         did = "all positions closed" if keep <= 0 else f"{self.s.bank_fraction:.0%} of every position closed, stops on the rest moved to break-even where in profit"
@@ -1805,6 +1817,21 @@ class AutoPilot:
         if not positions:
             return ""
         return f"the account reached the owner's profit target (+${gain:,.2f}, {gain / base * 100:.1f}% since the last bank): {did}"
+
+    def _retire_playbook(self) -> None:
+        """After a full bank the old playbook must not reopen the book by itself.
+
+        It is kept as previous_playbook.json for the manager's context and removed as the active playbook, so the
+        runner stays flat until the manager writes a new one. `bank_retired` also stops the rules fallback from
+        writing one in the manager's place.
+        """
+        sd = Path(self.s.state_dir)
+        pb = load_playbook(self.s)
+        if pb:
+            _write(sd / "previous_playbook.json", {**pb, "retired_at": utc_now().isoformat(timespec="seconds"), "retired_by": "profit-target bank"})
+            (sd / "playbook.json").unlink(missing_ok=True)
+        self.runner.state["bank_retired"] = True
+        self.runner.state.pop("bank_factor", None)
 
     def _bank_part(self, positions: dict, keep: float, reason: str) -> None:
         """Close part of every position, shrink the playbook to match and protect what is left."""
@@ -1850,6 +1877,8 @@ class AutoPilot:
         self.last_review = time.time()
         self.runner.state["last_review"] = self.last_review
         if not self.use_llm:
+            if self.runner.state.get("bank_retired"):
+                return  # after a full bank only the manager's own new playbook may trade
             if fresh_research or load_playbook(self.s) is None:
                 self._rules(card, "LLM disabled")
             return
@@ -1863,10 +1892,16 @@ class AutoPilot:
             self.log(f"manager report (AI cost ${summary['cost_usd']:.4f}, ended: {summary['stop_reason']}):\n" + summary["report"])
         except AgentError as e:
             self.log(f"LLM manager unavailable: {e}")
+            if self.runner.state.get("bank_retired"):
+                self.log("after the bank the account stays flat until the manager writes a playbook")
+                return
             if load_playbook(self.s) is None:
                 self._rules(card, "LLM unavailable")
             return
         if load_playbook(self.s) is None:
+            if self.runner.state.get("bank_retired"):
+                self.log("the manager did not write a new playbook after the bank: staying flat")
+                return
             self._rules(card, "the LLM did not set a playbook")
 
     KILL_EVERY = 30 * 60
@@ -1983,7 +2018,7 @@ class AutoPilot:
             self.last_review_equity, self.last_review_profit = equity, profit
             self.runner.state.update(last_review_equity=equity, last_review_profit=profit)
             self.manage(card, fresh, event=banked, ask=self.BANK_ASK)
-        elif fresh or resized or load_playbook(self.s) is None or time.time() - self.last_review > self.review_seconds:
+        elif fresh or resized or (load_playbook(self.s) is None and not self.runner.state.get("bank_retired")) or time.time() - self.last_review > self.review_seconds:
             self.last_review_equity, self.last_review_profit = equity, profit
             self.runner.state.update(last_review_equity=equity, last_review_profit=profit)
             self.manage(card, fresh)

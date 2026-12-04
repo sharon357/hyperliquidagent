@@ -5,6 +5,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from pathlib import Path
+
 from hyperbot import indicators as ind
 from hyperbot.backtest import BacktestConfig, grid_search, run_backtest, walk_forward
 from hyperbot.config import Settings
@@ -2400,7 +2402,7 @@ def test_owner_trailing_cap_overrides_wider_or_off_settings(stack, monkeypatch):
     assert "at most 3%" in ex.risk.limits()["owner_trailing_cap"]
 
 
-def test_profit_target_banks_everything_then_rebuilds(stack, monkeypatch):
+def test_profit_target_banks_everything_then_waits_for_a_new_playbook(stack, monkeypatch):
     from hyperbot import auto
 
     s, data, broker, ex = stack
@@ -2429,8 +2431,13 @@ def test_profit_target_banks_everything_then_rebuilds(stack, monkeypatch):
     assert len(reviews) == 2 and "profit target" in reviews[1][0] and reviews[1][1] == pilot.BANK_ASK
     assert pilot.runner.state["bank_ref"] == pytest.approx(10_600)  # the next target is measured from here
     assert not pilot.runner.state["blocked"]  # our own close is not a stop-out
-    assert broker.account().positions["BTC"].entry_px == pytest.approx(top)  # closed, then rebuilt from flat
+    assert not broker.account().positions and auto.load_playbook(s) is None  # closed, and the old playbook does not reopen it
     pilot.tick()
+    assert not broker.account().positions  # still flat: only a new playbook from the manager may trade
+    pilot._rules(card, "stands in for the manager's new playbook")
+    pilot.runner.state.pop("bank_retired", None)  # what tool_set_playbook does
+    pilot.tick()
+    assert broker.account().positions["BTC"].entry_px == pytest.approx(top)  # rebuilt by the new decision
     assert len(reviews) == 2  # no repeat until another 5% is made
     # A jump far beyond the target in one tick looks like a deposit the ledger has not shown yet: wait.
     data.prices["BTC"] = top * (1 + 0.22 / weight)  # over four times the target, under the 25% that reads as a resize
@@ -3090,3 +3097,115 @@ def test_sprints_on_smaller_coins_risk_less_and_need_a_bigger_head_start(stack):
     assert sprint_min_profit(s, "SEI") == 2.0
     s.sprint_risk_pct = 1.0  # the alt cap never raises a lower owner limit
     assert sprint_max_risk(s, "SEI") == 1.0
+
+
+def test_a_full_bank_retires_the_playbook_and_the_account_stays_flat(stack, monkeypatch):
+    """After a full bank the old playbook is history: the runner must not reopen it, and no fallback writes one."""
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    s.profit_target_pct = 5.0
+    s.bank_fraction = 1.0
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    pb = {"allocations": [{"coin": "BTC", "strategy": "x", "interval": "4h", "weight": 0.5}], "risk_scale": 1.0}
+    auto._write(Path(s.state_dir) / "playbook.json", pb)
+    ex.set_target("BTC", 2000.0, stop_loss_pct=5.0, source="test")
+    pilot.runner.state["bank_ref"], pilot.runner.state["bank_day"] = 0.0, auto.utc_now().strftime("%Y-%m-%d")
+    assert pilot._bank(10_000.0, 600.0)  # a 6% gain on a 5% target
+    assert not broker.account().positions
+    assert auto.load_playbook(s) is None  # not active any more
+    prev = auto._read(Path(s.state_dir) / "previous_playbook.json")
+    assert prev["allocations"] == pb["allocations"] and prev["retired_by"] == "profit-target bank"
+    pilot.runner.step(auto.load_playbook(s))
+    assert not broker.account().positions  # the engine does not bring the old book back
+    pilot.manage({}, True)  # no LLM: the rules fallback must not write a playbook either
+    assert auto.load_playbook(s) is None
+    # the manager sees the history, labelled as such
+    agent = auto.PortfolioAgent(s, ex, data, client=object(), runner=pilot.runner)
+    got = agent.tool_get_playbook({})
+    assert got["playbook"] is None and got["previous_playbook"]["allocations"] == pb["allocations"]
+    # a new playbook lifts the retirement
+    agent.tool_set_playbook({"allocations": [], "rationale": "stay flat"})
+    assert "bank_retired" not in pilot.runner.state
+
+
+def test_a_failed_new_playbook_after_a_bank_keeps_the_account_flat(stack, monkeypatch):
+    """If writing the replacement playbook fails, the retirement stays: no fallback may bring a book back."""
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    s.profit_target_pct = 5.0
+    s.bank_fraction = 1.0
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    auto._write(Path(s.state_dir) / "playbook.json", {"allocations": [{"coin": "BTC", "strategy": "x", "interval": "4h", "weight": 0.5}], "risk_scale": 1.0})
+    ex.set_target("BTC", 2000.0, stop_loss_pct=5.0, source="test")
+    pilot.runner.state["bank_ref"], pilot.runner.state["bank_day"] = 0.0, auto.utc_now().strftime("%Y-%m-%d")
+    assert pilot._bank(10_000.0, 600.0)
+    agent = auto.PortfolioAgent(s, ex, data, client=object(), runner=pilot.runner)
+
+    def boom(*a, **k):
+        raise RuntimeError("could not write the playbook")
+
+    monkeypatch.setattr(auto, "make_playbook", boom)
+    with pytest.raises(RuntimeError):
+        agent.tool_set_playbook({"allocations": [], "rationale": "x"})
+    assert pilot.runner.state.get("bank_retired") is True
+    assert auto._read(pilot.runner.path).get("bank_retired") is True  # and it is what is persisted
+    assert auto.load_playbook(s) is None
+    pilot.manage({}, True)  # the fallback must not write one
+    pilot.runner.step(auto.load_playbook(s))
+    assert auto.load_playbook(s) is None and not broker.account().positions
+
+
+def test_after_a_bank_a_failed_tool_call_is_an_error_and_a_later_review_can_install_a_playbook(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    card = _card([{"coin": "BTC", "interval": "4h", "strategy": "tsmom", "oos_sharpe": 1.5}])
+    card["generated"] = auto.utc_now().isoformat()
+    card["rows"][0]["pbo"] = 0.1
+    monkeypatch.setattr(auto, "load_scorecard", lambda s_: card)
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    s.max_daily_loss_pct, s.max_drawdown_pct, s.review_move_pct, s.profit_target_pct = 50.0, 80.0, 0.0, 5.0
+    s.bank_fraction = 1.0
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None, review_seconds=3600)
+    pilot.tick()  # opens the first book
+    pilot.runner.state["bank_ref"], pilot.runner.state["bank_day"] = 0.0, auto.utc_now().strftime("%Y-%m-%d")
+    assert pilot._bank(10_000.0, 600.0)
+    agent = auto.PortfolioAgent(s, ex, data, client=object(), runner=pilot.runner)
+
+    real = auto.make_playbook
+    monkeypatch.setattr(auto, "make_playbook", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("disk full")))
+    out, is_error = agent.dispatch("set_playbook", {"allocations": [], "rationale": "x"})
+    assert is_error and "disk full" in out  # the loop reports a failed tool, not a saved playbook
+    assert pilot.runner.state.get("bank_retired") and auto.load_playbook(s) is None
+    monkeypatch.setattr(auto, "make_playbook", real)
+
+    reviews = []
+    monkeypatch.setattr(pilot, "manage", lambda c, fresh, event="", **k: reviews.append(event))
+    pilot.last_review = time.time()
+    pilot.tick()
+    assert not reviews and not broker.account().positions  # no review storm while retired, and still flat
+    pilot.last_review = time.time() - 2 * 3600  # the scheduled review comes due
+    pilot.tick()
+    assert reviews  # it runs again
+    out, is_error = agent.dispatch("set_playbook", {"allocations": [{"coin": "BTC", "strategy": "tsmom", "interval": "4h", "weight": 0.5}], "rationale": "fresh"})
+    assert not is_error and auto.load_playbook(s) is not None and not pilot.runner.state.get("bank_retired")
+    res = pilot.runner.step(auto.load_playbook(s))
+    assert "BTC" in broker.account().positions, (res, auto.load_playbook(s), pilot.runner.state)  # only now does it trade
+
+
+def test_retry_note_separates_live_actions_from_failed_calls():
+    from hyperbot.agent import retry_note
+
+    acts = [{"tool": "close_position", "input": {"coin": "BTC"}, "result": {"status": "executed"}},
+            {"tool": "set_playbook", "input": {"allocations": []}, "result": {"error": "RuntimeError: disk full"}}]
+    note = retry_note("deepseek: timeout", acts)
+    assert "now live: close_position" in note and "set_playbook" not in note.split("FAILED")[0]
+    assert "FAILED and changed nothing: set_playbook" in note and "disk full" in note
+    assert "now live: nothing" in retry_note("x", [acts[1]])
