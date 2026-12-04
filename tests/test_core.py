@@ -3129,3 +3129,33 @@ def test_a_full_bank_retires_the_playbook_and_the_account_stays_flat(stack, monk
     # a new playbook lifts the retirement
     agent.tool_set_playbook({"allocations": [], "rationale": "stay flat"})
     assert "bank_retired" not in pilot.runner.state
+
+
+def test_a_failed_new_playbook_after_a_bank_keeps_the_account_flat(stack, monkeypatch):
+    """If writing the replacement playbook fails, the retirement stays: no fallback may bring a book back."""
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    s.profit_target_pct = 5.0
+    s.bank_fraction = 1.0
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    auto._write(Path(s.state_dir) / "playbook.json", {"allocations": [{"coin": "BTC", "strategy": "x", "interval": "4h", "weight": 0.5}], "risk_scale": 1.0})
+    ex.set_target("BTC", 2000.0, stop_loss_pct=5.0, source="test")
+    pilot.runner.state["bank_ref"], pilot.runner.state["bank_day"] = 0.0, auto.utc_now().strftime("%Y-%m-%d")
+    assert pilot._bank(10_000.0, 600.0)
+    agent = auto.PortfolioAgent(s, ex, data, client=object(), runner=pilot.runner)
+
+    def boom(*a, **k):
+        raise RuntimeError("could not write the playbook")
+
+    monkeypatch.setattr(auto, "make_playbook", boom)
+    with pytest.raises(RuntimeError):
+        agent.tool_set_playbook({"allocations": [], "rationale": "x"})
+    assert pilot.runner.state.get("bank_retired") is True
+    assert auto._read(pilot.runner.path).get("bank_retired") is True  # and it is what is persisted
+    assert auto.load_playbook(s) is None
+    pilot.manage({}, True)  # the fallback must not write one
+    pilot.runner.step(auto.load_playbook(s))
+    assert auto.load_playbook(s) is None and not broker.account().positions

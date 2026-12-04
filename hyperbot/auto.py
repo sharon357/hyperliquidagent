@@ -1654,7 +1654,6 @@ class PortfolioAgent(TradingAgent):
     def tool_set_playbook(self, a: dict) -> dict:
         self.runner.state["blocked"].clear()  # a new decision supersedes earlier stop-outs and manual closes
         self.runner.state.pop("bank_factor", None)  # and sizes from scratch: the new weights are what you want now
-        self.runner.state.pop("bank_retired", None)  # a fresh decision after a full bank: the account may trade again
         # Running sprints are kept: one whose leg is still in the new plan keeps running from its own start, and the
         # runner ends any whose leg is gone (restoring the base stop). Finished or cut sprints start fresh.
         self.runner.state["sprints"] = {k: v for k, v in self.runner.state.get("sprints", {}).items()
@@ -1684,6 +1683,9 @@ class PortfolioAgent(TradingAgent):
         pb, warnings = make_playbook(
             self.s, load_scorecard(self.s), a.get("allocations") or [], a.get("risk_scale", 1.0), a.get("rationale", ""), source="llm"
         )
+        # Only now does a replacement exist: lift the post-bank retirement (a failure above leaves the account flat).
+        self.runner.state.pop("bank_retired", None)
+        _write(self.runner.path, self.runner.state)
         self.journal.write("playbook", source="llm", allocations=pb["allocations"], risk_scale=pb["risk_scale"], warnings=warnings)
         if refused:
             warnings.append(f"dropped {len(refused)} copy leg(s): the copy-trade scout is not running in this process")
