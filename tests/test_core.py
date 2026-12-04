@@ -3159,3 +3159,42 @@ def test_a_failed_new_playbook_after_a_bank_keeps_the_account_flat(stack, monkey
     pilot.manage({}, True)  # the fallback must not write one
     pilot.runner.step(auto.load_playbook(s))
     assert auto.load_playbook(s) is None and not broker.account().positions
+
+
+def test_after_a_bank_a_failed_tool_call_is_an_error_and_a_later_review_can_install_a_playbook(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    card = _card([{"coin": "BTC", "interval": "4h", "strategy": "tsmom", "oos_sharpe": 1.5}])
+    card["generated"] = auto.utc_now().isoformat()
+    card["rows"][0]["pbo"] = 0.1
+    monkeypatch.setattr(auto, "load_scorecard", lambda s_: card)
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    s.max_daily_loss_pct, s.max_drawdown_pct, s.review_move_pct, s.profit_target_pct = 50.0, 80.0, 0.0, 5.0
+    s.bank_fraction = 1.0
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None, review_seconds=3600)
+    pilot.tick()  # opens the first book
+    pilot.runner.state["bank_ref"], pilot.runner.state["bank_day"] = 0.0, auto.utc_now().strftime("%Y-%m-%d")
+    assert pilot._bank(10_000.0, 600.0)
+    agent = auto.PortfolioAgent(s, ex, data, client=object(), runner=pilot.runner)
+
+    real = auto.make_playbook
+    monkeypatch.setattr(auto, "make_playbook", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("disk full")))
+    out, is_error = agent.dispatch("set_playbook", {"allocations": [], "rationale": "x"})
+    assert is_error and "disk full" in out  # the loop reports a failed tool, not a saved playbook
+    assert pilot.runner.state.get("bank_retired") and auto.load_playbook(s) is None
+    monkeypatch.setattr(auto, "make_playbook", real)
+
+    reviews = []
+    monkeypatch.setattr(pilot, "manage", lambda c, fresh, event="", **k: reviews.append(event))
+    pilot.last_review = time.time()
+    pilot.tick()
+    assert not reviews and not broker.account().positions  # no review storm while retired, and still flat
+    pilot.last_review = time.time() - 2 * 3600  # the scheduled review comes due
+    pilot.tick()
+    assert reviews  # it runs again
+    out, is_error = agent.dispatch("set_playbook", {"allocations": [{"coin": "BTC", "strategy": "tsmom", "interval": "4h", "weight": 0.5}], "rationale": "fresh"})
+    assert not is_error and auto.load_playbook(s) is not None and not pilot.runner.state.get("bank_retired")
+    res = pilot.runner.step(auto.load_playbook(s))
+    assert "BTC" in broker.account().positions, (res, auto.load_playbook(s), pilot.runner.state)  # only now does it trade
