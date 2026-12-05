@@ -269,19 +269,37 @@ def trending() -> list[dict]:
         datalog.data_error(src, kind, e)
         raise
     out = []
-    for c in raw[:15]:
-        item = c.get("item", {}) if isinstance(c, dict) else {}
-        if not item.get("symbol"):
-            continue  # not a usable trending entry
-        change = (item.get("data", {}).get("price_change_percentage_24h") or {}).get("usd")
-        out.append(
-            {
-                "symbol": str(item.get("symbol", "")).upper()[:12],
-                "name": clean_text(item.get("name") or "", 40),
-                "market_cap_rank": item.get("market_cap_rank"),
-                "change_24h_pct": round(change, 1) if isinstance(change, (int, float)) else None,
-            }
-        )
+    try:
+        for c in raw[:15]:
+            if not isinstance(c, dict) or not isinstance(c.get("item"), dict):
+                raise ValueError("malformed CoinGecko trending coin entry")
+            item = c["item"]
+            symbol = item.get("symbol")
+            if not symbol:
+                continue  # structurally valid but not a usable trending entry
+            if not isinstance(symbol, str):
+                raise ValueError("CoinGecko trending symbol is not text")
+            details = item.get("data") or {}
+            if not isinstance(details, dict):
+                raise ValueError("CoinGecko trending item data is not an object")
+            changes = details.get("price_change_percentage_24h") or {}
+            if not isinstance(changes, dict):
+                raise ValueError("CoinGecko 24h price-change data is not an object")
+            change = changes.get("usd")
+            name = item.get("name") or ""
+            if not isinstance(name, str):
+                raise ValueError("CoinGecko trending name is not text")
+            out.append(
+                {
+                    "symbol": symbol.upper()[:12],
+                    "name": clean_text(name, 40),
+                    "market_cap_rank": item.get("market_cap_rank"),
+                    "change_24h_pct": round(change, 1) if isinstance(change, (int, float)) else None,
+                }
+            )
+    except Exception as e:
+        datalog.data_error(src, kind, f"invalid response: {type(e).__name__}: {e}")
+        raise
     if out:
         datalog.data_ok(src, kind, count=len(out))
     else:
