@@ -2087,6 +2087,11 @@ class AutoPilot:
         if asked and time.time() - self.last_owner_review < self.OWNER_REVIEW_GAP:
             # A review the owner asked for ran a few minutes ago: this one waits its turn (it is kept, not dropped).
             self.runner.owner_review, asked = asked, None
+        if asked and watched:
+            # An owner-requested review must not consume watcher alerts without showing them to the manager.
+            asked = f"{asked}; ALSO: watcher reports: {watched}"
+            self.log(f"watcher events: outcome=combined types={watched_types} via=owner_review")
+            watched = ""
         if event and (asked or watched):
             # A stop-out, kill-switch or big-move event must not be lost because another review runs this tick:
             # it goes into that review instead.
