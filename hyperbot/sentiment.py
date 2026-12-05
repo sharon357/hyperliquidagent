@@ -279,7 +279,7 @@ def trending() -> list[dict]:
                 continue  # structurally valid but not a usable trending entry
             if not isinstance(symbol, str):
                 raise ValueError("CoinGecko trending symbol is not text")
-            details = item.get("data") or {}
+            details = item.get("data", {})
             if not isinstance(details, dict):
                 raise ValueError("CoinGecko trending item data is not an object")
             changes = details.get("price_change_percentage_24h") or {}
