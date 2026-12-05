@@ -44,6 +44,18 @@ def test_dvol_ok_empty_error_stale(lines, monkeypatch):
     assert sum("DATA_OK" in x for x in lines) == 1  # only the valid read
 
 
+def test_dvol_malformed_rows_are_errors(lines, monkeypatch):
+    now = 1700000000.0
+    for rows in ([[now * 1000]], [[now * 1000, 1, 1, 1, "not-a-number"]]):
+        lines.clear()
+        monkeypatch.setattr(cx, "_get", lambda *a, _rows=rows, **k: {"result": {"data": _rows}})
+        assert cx.dvol("BTC", now=lambda: now) is None
+        assert len(lines) == 1 and lines[0].startswith(
+            "[DATA_ERROR] source=deribit type=volatility_index error=BTC:"
+        )
+        assert "DATA_OK" not in lines[0]
+
+
 # ---------------------------------------------------------------- news / sentiment
 def rss(*dates, titles=None):
     items = "".join(
@@ -171,6 +183,34 @@ def test_trending_ok_empty_error(lines, monkeypatch):
     with pytest.raises(ValueError):
         sentiment.trending()
     assert lines[-1].startswith("[DATA_ERROR] source=coingecko type=trending_items")
+
+
+def test_trending_request_failure_is_logged(lines, monkeypatch):
+    def boom(*a, **k):
+        raise TimeoutError("CoinGecko unavailable")
+
+    monkeypatch.setattr(sentiment, "_request", boom)
+    with pytest.raises(TimeoutError):
+        sentiment.trending()
+    assert lines == [
+        "[DATA_ERROR] source=coingecko type=trending_items error=TimeoutError: CoinGecko unavailable"
+    ]
+
+
+@pytest.mark.parametrize("entry", [
+    {"item": None},
+    {"item": "not-an-object"},
+    None,
+    {"item": {"symbol": "abc", "data": []}},
+])
+def test_trending_malformed_nested_entries_are_logged(lines, monkeypatch, entry):
+    monkeypatch.setattr(sentiment, "_request", lambda *a, **k: Resp({"coins": [entry]}))
+    with pytest.raises(ValueError):
+        sentiment.trending()
+    assert len(lines) == 1 and lines[0].startswith(
+        "[DATA_ERROR] source=coingecko type=trending_items error=invalid response:"
+    )
+    assert "DATA_OK" not in lines[0]
 
 
 def test_search_news_logs(lines, monkeypatch):
