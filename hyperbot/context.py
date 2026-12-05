@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 
 import requests
 
+from . import datalog
+
 HL_INFO = "https://api.hyperliquid.xyz/info"
 
 
@@ -60,17 +62,39 @@ def binance_spot_mid(symbol: str) -> float:
     return (float(d["bidPrice"]) + float(d["askPrice"])) / 2
 
 
-def dvol(currency: str) -> tuple[float, float] | None:
-    """(latest DVOL, change over about an hour) from Deribit's public volatility index."""
-    end = int(time.time() * 1000)
-    d = _get("https://www.deribit.com/api/v2/public/get_volatility_index_data",
-             {"currency": currency, "start_timestamp": end - 3 * 3600 * 1000, "end_timestamp": end, "resolution": "60"})
-    rows = (d.get("result") or {}).get("data") or []  # [time, open, high, low, close]
-    if not rows:
+DVOL_STALE_S = 600.0  # the index is published every minute: a newest point older than this is not current
+
+
+def dvol(currency: str, now=time.time) -> tuple[float, float] | None:
+    """(latest DVOL, change over about an hour) from Deribit's public volatility index.
+
+    Every outcome is logged: DATA_OK only once a valid value has been parsed; an empty answer, an unusable value,
+    a request failure or data older than DVOL_STALE_S is DATA_EMPTY, DATA_ERROR or DATA_STALE (and None is returned
+    for the last, so a stale number is never shown as current).
+    """
+    src, kind = "deribit", "volatility_index"
+    end = int(now() * 1000)
+    try:
+        d = _get("https://www.deribit.com/api/v2/public/get_volatility_index_data",
+                 {"currency": currency, "start_timestamp": end - 3 * 3600 * 1000, "end_timestamp": end, "resolution": "60"})
+        rows = (d.get("result") or {}).get("data") or []  # [time, open, high, low, close]
+        if not rows:
+            datalog.data_empty(src, kind)
+            return None
+        rows.sort(key=lambda r: r[0])
+        last = float(rows[-1][4])
+        if not last > 0:
+            raise ValueError(f"invalid {currency} index value {rows[-1][4]!r}")
+        old = next((float(r[4]) for r in rows if r[0] >= rows[-1][0] - 3600 * 1000), float(rows[0][4]))
+    except Exception as e:
+        datalog.data_error(src, kind, f"{currency}: {type(e).__name__}: {e}")
         return None
-    rows.sort(key=lambda r: r[0])
-    last = float(rows[-1][4])
-    old = next((float(r[4]) for r in rows if r[0] >= rows[-1][0] - 3600 * 1000), float(rows[0][4]))
+    fetched = now()
+    age = fetched - rows[-1][0] / 1000
+    if age > DVOL_STALE_S:
+        datalog.data_stale(src, kind, age)
+        return None
+    datalog.data_ok(src, kind, fetched_at=fetched, after={"age": f"{int(age)}s", "currency": currency}, value=last)
     return last, last - old
 
 

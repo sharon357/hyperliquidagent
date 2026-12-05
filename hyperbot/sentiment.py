@@ -11,9 +11,12 @@ here, and the agent is told to treat them as data, never as instructions.
 from __future__ import annotations
 
 import re
+import time
 import xml.etree.ElementTree as ET
+from datetime import datetime
 from email.utils import parsedate_to_datetime
 
+from . import datalog
 from .data import HLData, _request
 
 FEEDS = {
@@ -58,9 +61,37 @@ def lexicon_score(title: str) -> int:
     return sum(w in BULLISH for w in words) - sum(w in BEARISH for w in words)
 
 
+FNG_STALE_S = 48 * 3600  # the index is published daily
+FEED_STALE_S = 72 * 3600  # a feed whose newest article is older than this has probably stopped
+
+
 def fear_greed() -> dict:
-    data = _request("GET", "https://api.alternative.me/fng/", params={"limit": 8}).json()["data"]
-    values = [int(d["value"]) for d in data]
+    """alternative.me Fear & Greed. The read is logged as exactly one of: DATA_OK (valid, fresh), DATA_STALE (valid but older
+    than FNG_STALE_S), DATA_EMPTY (no values) or DATA_ERROR (invalid or incomplete: bad value, no classification, or a
+    missing or malformed timestamp). A stale read is never also logged as OK."""
+    src, kind = "alternative_me", "fear_greed_index"
+    try:
+        data = _request("GET", "https://api.alternative.me/fng/", params={"limit": 8}).json()["data"]
+    except Exception as e:
+        datalog.data_error(src, kind, e)
+        raise
+    if not data:
+        datalog.data_empty(src, kind)
+        raise ValueError("alternative.me returned no index values")
+    try:
+        values = [int(d["value"]) for d in data]
+        label = str(data[0]["value_classification"]).strip()
+        published = float(data[0]["timestamp"])
+        if not (0 <= values[0] <= 100) or not label or published <= 0:
+            raise ValueError(f"invalid index value {values[0]!r}, classification {label!r} or timestamp {published!r}")
+    except Exception as e:
+        datalog.data_error(src, kind, f"invalid response: {type(e).__name__}: {e}")
+        raise ValueError(f"alternative.me response invalid: {e}") from e
+    age = time.time() - published
+    if age > FNG_STALE_S:
+        datalog.data_stale(src, kind, age)
+    else:
+        datalog.data_ok(src, kind, value=values[0], classification=label, after={"age": f"{int(age)}s"})
     return {
         "value": values[0],
         "label": data[0]["value_classification"],
@@ -71,27 +102,63 @@ def fear_greed() -> dict:
     }
 
 
+def parse_feed(source: str, content: bytes) -> list[dict]:
+    """Articles (non-empty title) from RSS bytes, `published` empty when the date is missing or malformed.
+    Raises ET.ParseError on invalid XML."""
+    root = ET.fromstring(content)
+    items = []
+    for item in root.iter("item"):
+        title = clean_text(item.findtext("title") or "")
+        if not title:
+            continue
+        published = ""
+        try:
+            published = parsedate_to_datetime(item.findtext("pubDate") or "").isoformat(timespec="minutes")
+        except (TypeError, ValueError):
+            pass
+        lower = title.lower()
+        tagged = [c for c, names in COIN_NAMES.items() if any(re.search(rf"\b{n}\b", lower) for n in names)]
+        items.append({"source": source, "published": published, "title": title, "coins": tagged, "keyword_score": lexicon_score(title)})
+    return items
+
+
+def _log_feed(key: str, items: list[dict]) -> None:
+    """Exactly one verdict per read: DATA_EMPTY (no articles), DATA_ERROR (articles but none with a usable publication date),
+    DATA_STALE (newest dated article older than FEED_STALE_S) or DATA_OK. Only dated articles are counted, and freshness is
+    judged before anything is called a success. `fetched_at` is when we read the feed, not when it was published."""
+    if not items:
+        datalog.data_empty(key, "rss_articles")
+        return
+    dated = [x for x in items if x["published"]]
+    if not dated:
+        datalog.data_error(key, "rss_articles", f"incomplete: {len(items)} articles, none with a valid publication date")
+        return
+    age = time.time() - max(datetime.fromisoformat(x["published"]).timestamp() for x in dated)
+    if age > FEED_STALE_S:
+        datalog.data_stale(key, "rss_articles", age)
+        return
+    extra = {"newest_age": f"{int(age)}s"}
+    if len(dated) < len(items):
+        extra["undated_skipped"] = len(items) - len(dated)
+    datalog.data_ok(key, "rss_articles", count=len(dated), after=extra)
+
+
 def news(limit: int = 30, coins: list[str] | None = None) -> list[dict]:
     items = []
     for source, url in FEEDS.items():
+        key = source.lower()
         try:
-            root = ET.fromstring(_request("GET", url, retries=2, timeout=12).content)
-        except Exception:
+            content = _request("GET", url, retries=2, timeout=12).content
+        except Exception as e:
+            datalog.data_error(key, "rss_articles", e)
             continue  # one dead feed should not break the snapshot
-        for item in root.iter("item"):
-            title = clean_text(item.findtext("title") or "")
-            if not title:
-                continue
-            published = ""
-            try:
-                published = parsedate_to_datetime(item.findtext("pubDate") or "").isoformat(timespec="minutes")
-            except (TypeError, ValueError):
-                pass
-            lower = title.lower()
-            tagged = [c for c, names in COIN_NAMES.items() if any(re.search(rf"\b{n}\b", lower) for n in names)]
-            items.append(
-                {"source": source, "published": published, "title": title, "coins": tagged, "keyword_score": lexicon_score(title)}
-            )
+        try:
+            got = parse_feed(source, content)
+        except Exception as e:
+            datalog.data_error(key, "rss_articles", f"invalid XML: {type(e).__name__}: {e}")
+            continue
+        _log_feed(key, got)
+        items += got
     items.sort(key=lambda x: x["published"], reverse=True)
     if coins:
         wanted = set(coins)
@@ -159,7 +226,11 @@ def search_news(query: str, limit: int = 12) -> list[dict]:
     from urllib.parse import quote_plus
 
     url = f"https://news.google.com/rss/search?q={quote_plus(query[:120])}+when:7d&hl=en-US&gl=US&ceid=US:en"
-    root = ET.fromstring(_request("GET", url, retries=2, timeout=15).content)
+    try:
+        root = ET.fromstring(_request("GET", url, retries=2, timeout=15).content)
+    except Exception as e:
+        datalog.data_error("google_news", "rss_search_articles", e)
+        raise
     items = []
     for item in root.iter("item"):
         title = clean_text(item.findtext("title") or "", 200)
@@ -179,22 +250,58 @@ def search_news(query: str, limit: int = 12) -> list[dict]:
             }
         )
     items.sort(key=lambda x: x["published"], reverse=True)
+    if items:
+        datalog.data_ok("google_news", "rss_search_articles", count=len(items))
+    else:
+        datalog.data_empty("google_news", "rss_search_articles")
     return items[:limit]
 
 
 def trending() -> list[dict]:
     """What retail is searching for right now (CoinGecko trending). A crowd-attention gauge."""
-    data = _request("GET", "https://api.coingecko.com/api/v3/search/trending", retries=2, timeout=15).json()
+    src, kind = "coingecko", "trending_items"
+    try:
+        data = _request("GET", "https://api.coingecko.com/api/v3/search/trending", retries=2, timeout=15).json()
+        raw = data.get("coins")
+        if not isinstance(raw, list):
+            raise ValueError("no `coins` list in the response")
+    except Exception as e:
+        datalog.data_error(src, kind, e)
+        raise
     out = []
-    for c in data.get("coins", [])[:15]:
-        item = c.get("item", {})
-        change = (item.get("data", {}).get("price_change_percentage_24h") or {}).get("usd")
-        out.append(
-            {
-                "symbol": str(item.get("symbol", "")).upper()[:12],
-                "name": clean_text(item.get("name") or "", 40),
-                "market_cap_rank": item.get("market_cap_rank"),
-                "change_24h_pct": round(change, 1) if isinstance(change, (int, float)) else None,
-            }
-        )
+    try:
+        for c in raw[:15]:
+            if not isinstance(c, dict) or not isinstance(c.get("item"), dict):
+                raise ValueError("malformed CoinGecko trending coin entry")
+            item = c["item"]
+            symbol = item.get("symbol")
+            if not symbol:
+                continue  # structurally valid but not a usable trending entry
+            if not isinstance(symbol, str):
+                raise ValueError("CoinGecko trending symbol is not text")
+            details = item.get("data", {})
+            if not isinstance(details, dict):
+                raise ValueError("CoinGecko trending item data is not an object")
+            changes = details.get("price_change_percentage_24h") or {}
+            if not isinstance(changes, dict):
+                raise ValueError("CoinGecko 24h price-change data is not an object")
+            change = changes.get("usd")
+            name = item.get("name") or ""
+            if not isinstance(name, str):
+                raise ValueError("CoinGecko trending name is not text")
+            out.append(
+                {
+                    "symbol": symbol.upper()[:12],
+                    "name": clean_text(name, 40),
+                    "market_cap_rank": item.get("market_cap_rank"),
+                    "change_24h_pct": round(change, 1) if isinstance(change, (int, float)) else None,
+                }
+            )
+    except Exception as e:
+        datalog.data_error(src, kind, f"invalid response: {type(e).__name__}: {e}")
+        raise
+    if out:
+        datalog.data_ok(src, kind, count=len(out))
+    else:
+        datalog.data_empty(src, kind)
     return out
