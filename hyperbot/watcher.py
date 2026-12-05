@@ -810,7 +810,8 @@ class MarketWatcher:
             self._post_event(
                 "the watcher acted: " + "; ".join(f"{'CUT the sprint on' if e['kind'] == 'sprint_cut' else 'CLOSED'} {e['coin']} ({e['what']})" for e in done)
                 + f". This is the tested rule for trend trades hit by a fast move; that side of each coin is shut for "
-                f"{self.s.watch_act_hours:g}h. Decide what the freed capital should do and whether the rest of the book is still right"
+                f"{self.s.watch_act_hours:g}h. Decide what the freed capital should do and whether the rest of the book is still right",
+                event_type="watcher_action",
             )
             self.log(f"watcher: told the manager it closed {', '.join(e['coin'] for e in done)}")
             self.last_review_at = now
@@ -819,9 +820,14 @@ class MarketWatcher:
         if best:
             self.spent["usd"] += best["review_cost_usd"]
             others = [e["what"] for e in evs if e is not best and e.get("worth_a_review")]
+            additional = [
+                {"type": e["kind"], "message": f"Also: {e['what']}"}
+                for e in evs if e is not best and e.get("worth_a_review")
+            ]
             self._post_event(
-                f"{best['what']}. About ${best['at_stake_usd']:.2f} is at stake against a review costing ${best['review_cost_usd']:.3f}"
-                + (f". Also: {'; '.join(others)}" if others else "")
+                f"{best['what']}. About ${best['at_stake_usd']:.2f} is at stake against a review costing ${best['review_cost_usd']:.3f}",
+                event_type=best["kind"],
+                additional_events=additional,
             )
             self.log(f"watcher: waking the manager: {best['what']}")
             self.last_review_at = now
@@ -955,11 +961,25 @@ class MarketWatcher:
         m = {k: v for k, v in self.market.items() if k != "funding_by_venue_annual_pct"}
         return m
 
-    def _post_event(self, text: str) -> None:
-        """Hand an event to the autopilot; if one is already waiting for the review, add to it instead of replacing it."""
+    def _post_event(self, text: str, event_type: str = "watcher", additional_events: list[dict] | None = None) -> None:
+        """Queue individually typed, timestamped watcher events without overwriting events already waiting."""
         runner = self.pilot.runner
-        pending = getattr(runner, "watcher_event", None)
-        runner.watcher_event = f"{pending}; ALSO: {text}" if pending else text
+        now = time.time()
+        queued = [{"type": event_type, "created_at": now, "message": text}]
+        for event in additional_events or []:
+            queued.append({
+                "type": str(event.get("type") or "watcher"),
+                "created_at": now,
+                "message": str(event.get("message") or ""),
+            })
+        with self.pilot.lock:
+            pending = getattr(runner, "watcher_event", None)
+            if isinstance(pending, list):
+                queued = pending + queued
+            elif pending:
+                # Compatibility with a pre-upgrade in-memory event, should a hot reload ever leave one behind.
+                queued = [{"type": "legacy", "created_at": now, "message": str(pending)}] + queued
+            runner.watcher_event = queued
 
     def run(self) -> None:
         threading.Thread(target=self._run_streams, daemon=True, name="watcher-streams").start()
