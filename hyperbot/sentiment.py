@@ -66,30 +66,32 @@ FEED_STALE_S = 72 * 3600  # a feed whose newest article is older than this has p
 
 
 def fear_greed() -> dict:
+    """alternative.me Fear & Greed. The read is logged as exactly one of: DATA_OK (valid, fresh), DATA_STALE (valid but older
+    than FNG_STALE_S), DATA_EMPTY (no values) or DATA_ERROR (invalid or incomplete: bad value, no classification, or a
+    missing or malformed timestamp). A stale read is never also logged as OK."""
     src, kind = "alternative_me", "fear_greed_index"
     try:
         data = _request("GET", "https://api.alternative.me/fng/", params={"limit": 8}).json()["data"]
-        if not data:
-            datalog.data_empty(src, kind)
-            raise ValueError("alternative.me returned no index values")
-        values = [int(d["value"]) for d in data]
-        label = str(data[0]["value_classification"])
-        if not (0 <= values[0] <= 100) or not label:
-            raise ValueError(f"invalid index value {values[0]!r} / classification {label!r}")
-    except ValueError as e:
-        if "returned no index values" not in str(e):
-            datalog.data_error(src, kind, e)
-        raise
     except Exception as e:
         datalog.data_error(src, kind, e)
         raise
-    datalog.data_ok(src, kind, value=values[0], classification=label)
+    if not data:
+        datalog.data_empty(src, kind)
+        raise ValueError("alternative.me returned no index values")
     try:
-        age = time.time() - float(data[0]["timestamp"])
-        if age > FNG_STALE_S:
-            datalog.data_stale(src, kind, age)
-    except (KeyError, TypeError, ValueError):
-        pass
+        values = [int(d["value"]) for d in data]
+        label = str(data[0]["value_classification"]).strip()
+        published = float(data[0]["timestamp"])
+        if not (0 <= values[0] <= 100) or not label or published <= 0:
+            raise ValueError(f"invalid index value {values[0]!r}, classification {label!r} or timestamp {published!r}")
+    except Exception as e:
+        datalog.data_error(src, kind, f"invalid response: {type(e).__name__}: {e}")
+        raise ValueError(f"alternative.me response invalid: {e}") from e
+    age = time.time() - published
+    if age > FNG_STALE_S:
+        datalog.data_stale(src, kind, age)
+    else:
+        datalog.data_ok(src, kind, value=values[0], classification=label, after={"age": f"{int(age)}s"})
     return {
         "value": values[0],
         "label": data[0]["value_classification"],
@@ -101,7 +103,8 @@ def fear_greed() -> dict:
 
 
 def parse_feed(source: str, content: bytes) -> list[dict]:
-    """Valid articles (non-empty title) from RSS bytes. Raises ET.ParseError on invalid XML."""
+    """Articles (non-empty title) from RSS bytes, `published` empty when the date is missing or malformed.
+    Raises ET.ParseError on invalid XML."""
     root = ET.fromstring(content)
     items = []
     for item in root.iter("item"):
@@ -120,17 +123,24 @@ def parse_feed(source: str, content: bytes) -> list[dict]:
 
 
 def _log_feed(key: str, items: list[dict]) -> None:
-    """DATA_OK only for a feed that gave at least one valid article; an empty one is DATA_EMPTY. Staleness is judged on
-    the newest article's publication time, which is a different thing from when we fetched the feed."""
+    """Exactly one verdict per read: DATA_EMPTY (no articles), DATA_ERROR (articles but none with a usable publication date),
+    DATA_STALE (newest dated article older than FEED_STALE_S) or DATA_OK. Only dated articles are counted, and freshness is
+    judged before anything is called a success. `fetched_at` is when we read the feed, not when it was published."""
     if not items:
         datalog.data_empty(key, "rss_articles")
         return
-    datalog.data_ok(key, "rss_articles", count=len(items))
-    newest = max((x["published"] for x in items if x["published"]), default="")
-    if newest:
-        age = time.time() - datetime.fromisoformat(newest).timestamp()
-        if age > FEED_STALE_S:
-            datalog.data_stale(key, "rss_articles", age)
+    dated = [x for x in items if x["published"]]
+    if not dated:
+        datalog.data_error(key, "rss_articles", f"incomplete: {len(items)} articles, none with a valid publication date")
+        return
+    age = time.time() - max(datetime.fromisoformat(x["published"]).timestamp() for x in dated)
+    if age > FEED_STALE_S:
+        datalog.data_stale(key, "rss_articles", age)
+        return
+    extra = {"newest_age": f"{int(age)}s"}
+    if len(dated) < len(items):
+        extra["undated_skipped"] = len(items) - len(dated)
+    datalog.data_ok(key, "rss_articles", count=len(dated), after=extra)
 
 
 def news(limit: int = 30, coins: list[str] | None = None) -> list[dict]:

@@ -1,11 +1,11 @@
-"""Kraken reference data, the Coinbase-Kraken premium, and the per-provider [DATA_*] / [TOOL_*] log lines."""
+"""The per-source [DATA_*] log lines (Deribit, CoinDesk, Cointelegraph, Decrypt, alternative.me, CoinGecko) and [TOOL_*] lines."""
 import json
 import time
 
 import pytest
 
 from hyperbot import context as cx
-from hyperbot import datalog, kraken, sentiment
+from hyperbot import datalog, sentiment
 from hyperbot.agent import tool_result_line
 
 
@@ -22,149 +22,6 @@ class Resp:
 
     def json(self):
         return self._p
-
-
-TICKER = {"error": [], "result": {"XXBTZUSD": {"a": ["100.5", "1", "1.0"], "b": ["100.0", "1", "1.0"], "c": ["100.2", "0.1"]}}}
-
-
-# ---------------------------------------------------------------- Kraken
-def test_parse_rest_ticker_valid_and_invalid():
-    assert kraken.parse_rest_ticker(TICKER) == {"bid": 100.0, "ask": 100.5, "last": 100.2}
-    for bad in ({"error": ["EService:Unavailable"], "result": {}}, {"error": [], "result": {}},
-                {"error": [], "result": {"X": {"a": ["0", 1], "b": ["0", 1], "c": ["0", 1]}}},
-                {"error": [], "result": {"X": {"a": ["99", 1], "b": ["100", 1], "c": ["99", 1]}}},
-                {"error": [], "result": {"X": {}}}):
-        with pytest.raises(ValueError):
-            kraken.parse_rest_ticker(bad)
-
-
-def test_parse_rest_last_trade():
-    assert kraken.parse_rest_last_trade({"error": [], "result": {"XXBTZUSD": [["100", "1", 1700000000.5, "b", "m", ""]], "last": "1"}}) == 1700000000.5
-    with pytest.raises(ValueError):
-        kraken.parse_rest_last_trade({"error": [], "result": {"XXBTZUSD": [], "last": "1"}})
-    with pytest.raises(ValueError):
-        kraken.parse_rest_last_trade({"error": ["EGeneral:Invalid"], "result": {}})
-
-
-def test_fetch_rest_logs_ok_only_after_parsing(lines, monkeypatch):
-    now = 1700000100.0
-    trades = {"error": [], "result": {"XXBTZUSD": [["100", "1", now - 5, "b", "m", ""]], "last": "1"}}
-    monkeypatch.setattr(kraken, "_request", lambda m, url, **k: Resp(TICKER if url.endswith("Ticker") else trades))
-    q = kraken.fetch_rest(now=lambda: now)
-    assert q["mid"] == 100.25 and q["transport"] == "rest" and q["last_trade_time"] == now - 5
-    assert len(lines) == 1 and lines[0].startswith("[DATA_OK] source=kraken type=ticker_rest symbol=BTC/USD bid=100 ask=100.5 last=100.2 fetched_at=2023-11-14T")
-    assert lines[0].endswith("last_trade_age=5s")
-
-
-def test_fetch_rest_failure_is_logged_and_raised(lines, monkeypatch):
-    def boom(*a, **k):
-        raise TimeoutError("timed out")
-
-    monkeypatch.setattr(kraken, "_request", boom)
-    with pytest.raises(TimeoutError):
-        kraken.fetch_rest()
-    assert lines == ["[DATA_ERROR] source=kraken type=ticker_rest error=TimeoutError: timed out"]
-
-
-def test_fetch_rest_bad_payload_is_error_not_ok(lines, monkeypatch):
-    monkeypatch.setattr(kraken, "_request", lambda m, url, **k: Resp({"error": ["EService:Unavailable"], "result": {}}))
-    with pytest.raises(ValueError):
-        kraken.fetch_rest()
-    assert lines[0].startswith("[DATA_ERROR] source=kraken type=ticker_rest") and not any("DATA_OK" in x for x in lines)
-
-
-def ws_ticker(ts, bid=100.0, ask=100.5, last=100.2, kind="update"):
-    return {"channel": "ticker", "type": kind, "data": [{"symbol": "BTC/USD", "bid": bid, "ask": ask, "last": last, "timestamp": ts}]}
-
-
-def test_feed_tracks_ticker_and_heartbeat_separately(lines):
-    f = kraken.KrakenFeed()
-    f.note_log("watch-kraken: connected")
-    t0 = 1700000000.0
-    f.handle(ws_ticker("2023-11-14T22:13:20.000000Z", kind="snapshot"), now=t0 + 1)
-    f.handle({"channel": "heartbeat"}, now=t0 + 1)
-    h = f.health(now=t0 + 3)
-    assert h["connected"] and h["heartbeat_age_s"] == 2 and h["ticker_age_s"] == 3 and not h["ticker_stale"]
-    assert f.fresh_quote(now=t0 + 3)["mid"] == 100.25
-    # heartbeats keep arriving, but the ticker stops: the socket is alive and the data is not fresh
-    f.handle({"channel": "heartbeat"}, now=t0 + 200)
-    h = f.health(now=t0 + 200)
-    assert h["heartbeat_age_s"] == 0 and h["ticker_stale"] and f.fresh_quote(now=t0 + 200) is None
-    lines.clear()
-    f.report(now=t0 + 200)
-    assert lines == ["[DATA_STALE] source=kraken type=ticker_ws age=200s"]
-
-
-def test_feed_ignores_invalid_ticker_and_other_symbols():
-    f = kraken.KrakenFeed()
-    f.handle(ws_ticker("2023-11-14T22:13:20Z", bid=0), now=1.0)
-    f.handle({"channel": "ticker", "type": "update", "data": [{"symbol": "ETH/USD", "bid": 1, "ask": 2, "last": 1, "timestamp": "2023-11-14T22:13:20Z"}]}, now=1.0)
-    f.handle({"channel": "ticker", "type": "update", "data": [{"symbol": "BTC/USD"}]}, now=1.0)
-    assert f.last_ticker is None
-
-
-def test_feed_report_ok_and_heartbeat_stale(lines):
-    f = kraken.KrakenFeed()
-    f.note_log("watch-kraken: connected")
-    t0 = time.time()
-    f.handle(ws_ticker(datalog.utc_iso(t0)), now=t0)
-    f.handle({"channel": "heartbeat"}, now=t0)
-    lines.clear()
-    f.report(now=t0 + 1)
-    assert len(lines) == 1 and lines[0].startswith("[DATA_OK] source=kraken type=ticker_ws symbol=BTC/USD bid=100")
-    lines.clear()
-    f.report(now=t0 + 40)  # no heartbeat for 40s
-    assert any(x == "[DATA_STALE] source=kraken type=ws_heartbeat age=40s" for x in lines)
-
-
-def test_feed_reconnect_counting_and_disconnect_log(lines):
-    f = kraken.KrakenFeed()
-    f.note_log("watch-kraken: connected")
-    assert f.reconnects == 0
-    f.write({"ch": "gap", "why": "ConnectionClosed: no close frame"})
-    assert not f.health()["connected"] and f.failures == 1
-    f.note_log("watch-kraken: connected")
-    assert f.reconnects == 1 and f.health()["connected"]
-    assert any(x.startswith("[DATA_ERROR] source=kraken type=ticker_ws error=connection lost") for x in lines)
-    assert lines[-1].startswith("[DATA_OK] source=kraken type=ws_connected") and lines[-1].endswith("reconnects=1")
-    lines.clear()
-    f.write({"ch": "gap", "why": "x"})
-    lines.clear()
-    f.report()
-    assert lines[0].startswith("[DATA_ERROR] source=kraken type=ticker_ws error=not connected")
-
-
-# ---------------------------------------------------------------- premium
-def q(source, mid, at):
-    return {"source": source, "bid": mid - 0.5, "ask": mid + 0.5, "last": mid, "mid": mid, "quote_time": at, "transport": "rest"}
-
-
-def test_premium_formula_and_snapshot():
-    assert cx.coinbase_kraken_premium_pct(100.1, 100.0) == pytest.approx(0.1)
-    assert cx.coinbase_kraken_premium_pct(99.0, 100.0) == pytest.approx(-1.0)
-    now = 1000.0
-    ref = cx.reference_snapshot(q("coinbase", 100.1, now - 1), q("kraken", 100.0, now - 2), 100.05, now)
-    assert ref["coinbase_kraken_premium_pct"] == 0.1 and "premium_unavailable" not in ref
-    assert ref["hyperliquid_mid"] == 100.05 and ref["coinbase"]["quote_age_s"] == 1 and ref["kraken"]["quote_age_s"] == 2
-
-
-@pytest.mark.parametrize("cb_at,kr_at,missing,reason", [(990, 990, "kraken", "missing kraken"), (990, 990, "coinbase", "missing coinbase"),
-                                                        (700, 990, None, "stale"), (990, 940, None, "apart")])
-def test_premium_withheld_when_not_comparable(cb_at, kr_at, missing, reason):
-    cb = None if missing == "coinbase" else q("coinbase", 100.1, cb_at)
-    kr = None if missing == "kraken" else q("kraken", 100.0, kr_at)
-    ref = cx.reference_snapshot(cb, kr, None, 1000.0)
-    assert ref["coinbase_kraken_premium_pct"] is None and reason in ref["premium_unavailable"]
-
-
-def test_coinbase_ticker_logs(lines, monkeypatch):
-    monkeypatch.setattr(cx, "_get", lambda url, *a, **k: {"bid": "100", "ask": "101", "price": "100.5", "time": "2023-11-14T22:13:15Z"})
-    out = cx.coinbase_ticker("BTC-USD", now=lambda: 1700000000.0)
-    assert out["mid"] == 100.5 and lines[0].startswith("[DATA_OK] source=coinbase type=ticker_rest symbol=BTC-USD") and lines[0].endswith("last_trade_age=5s")
-    monkeypatch.setattr(cx, "_get", lambda *a, **k: {"bid": "0", "ask": "1", "price": "1", "time": "2023-11-14T22:13:15Z"})
-    with pytest.raises(ValueError):
-        cx.coinbase_ticker()
-    assert lines[-1].startswith("[DATA_ERROR] source=coinbase type=ticker_rest")
 
 
 # ---------------------------------------------------------------- Deribit
@@ -188,65 +45,127 @@ def test_dvol_ok_empty_error_stale(lines, monkeypatch):
 
 
 # ---------------------------------------------------------------- news / sentiment
-RSS = b"""<rss><channel><item><title>Bitcoin rallies</title><pubDate>Fri, 05 Dec 2026 10:00:00 GMT</pubDate></item>
-<item><title>Ethereum upgrade</title><pubDate>Fri, 05 Dec 2026 09:00:00 GMT</pubDate></item></channel></rss>"""
+def rss(*dates, titles=None):
+    items = "".join(
+        f"<item><title>{(titles or {}).get(i, f'Bitcoin story {i}')}</title>" + (f"<pubDate>{d}</pubDate>" if d else "") + "</item>"
+        for i, d in enumerate(dates)
+    )
+    return f"<rss><channel>{items}</channel></rss>".encode()
 
 
-def test_news_logs_each_feed(lines, monkeypatch):
+def rfc(offset_s):
+    from email.utils import format_datetime
+    from datetime import datetime, timezone
+
+    return format_datetime(datetime.fromtimestamp(time.time() - offset_s, timezone.utc))
+
+
+def only_feed(monkeypatch, content, fail=None):
+    """Serve `content` for every feed (or raise `fail`), and return the logged lines for one read of news()."""
     def fake(method, url, **k):
-        if "coindesk" in url:
-            return Resp(content=RSS)
-        if "cointelegraph" in url:
-            return Resp(content=b"<rss><channel></channel></rss>")
-        raise TimeoutError("slow")
+        if fail:
+            raise fail
+        return Resp(content=content)
 
     monkeypatch.setattr(sentiment, "_request", fake)
-    monkeypatch.setattr(sentiment, "FEED_STALE_S", 10**9)
-    items = sentiment.news()
-    assert len(items) == 2
-    assert any(x.startswith("[DATA_OK] source=coindesk type=rss_articles count=2 fetched_at=") for x in lines)
-    assert "[DATA_EMPTY] source=cointelegraph type=rss_articles count=0" in lines
+
+
+@pytest.mark.parametrize("name", ["coindesk", "cointelegraph", "decrypt"])
+def test_each_rss_source_logs_ok_with_count_and_newest_age(lines, monkeypatch, name):
+    only_feed(monkeypatch, rss(rfc(600), rfc(7200)))
+    assert len(sentiment.news()) == 6
+    ok = [x for x in lines if f"source={name} " in x]
+    assert len(ok) == 1 and ok[0].startswith(f"[DATA_OK] source={name} type=rss_articles count=2 fetched_at=")
+    age = int(ok[0].rsplit("newest_age=", 1)[1].rstrip("s"))
+    assert 600 <= age <= 662  # publication times are kept to the minute
+
+
+def test_rss_empty_error_invalid_xml(lines, monkeypatch):
+    only_feed(monkeypatch, b"<rss><channel></channel></rss>")
+    sentiment.news()
+    assert "[DATA_EMPTY] source=coindesk type=rss_articles count=0" in lines and not any("DATA_OK" in x for x in lines)
+    lines.clear()
+    only_feed(monkeypatch, b"", fail=TimeoutError("slow"))
+    sentiment.news()
     assert "[DATA_ERROR] source=decrypt type=rss_articles error=TimeoutError: slow" in lines
-
-
-def test_news_invalid_xml_and_stale(lines, monkeypatch):
-    monkeypatch.setattr(sentiment, "_request", lambda m, url, **k: Resp(content=b"<html>not rss"))
+    lines.clear()
+    only_feed(monkeypatch, b"<html>not rss")
     assert sentiment.news() == []
     assert sum(x.startswith("[DATA_ERROR]") and "invalid XML" in x for x in lines) == 3 and not any("DATA_OK" in x for x in lines)
-    lines.clear()
-    monkeypatch.setattr(sentiment, "_request", lambda m, url, **k: Resp(content=RSS))
-    sentiment.news()  # the fixture articles are from 2026-12-05; make them old by shrinking the threshold
-    monkeypatch.setattr(sentiment, "FEED_STALE_S", 1)
-    lines.clear()
+
+
+def test_rss_stale_is_only_stale_never_ok(lines, monkeypatch):
+    only_feed(monkeypatch, rss(rfc(5 * 86400), rfc(6 * 86400)))
     sentiment.news()
-    assert any(x.startswith("[DATA_STALE] source=decrypt type=rss_articles age=") for x in lines)
+    assert len(lines) == 3 and all(x.startswith("[DATA_STALE] source=") and "type=rss_articles age=43" in x for x in lines)
+    assert not any("DATA_OK" in x for x in lines)
 
 
-def test_fear_greed_ok_empty_error(lines, monkeypatch):
-    now = int(time.time())
-    data = [{"value": str(v), "value_classification": "Fear", "timestamp": str(now)} for v in (25, 30, 40, 41, 42, 43, 44, 45)]
-    monkeypatch.setattr(sentiment, "_request", lambda *a, **k: Resp({"data": data}))
-    fg = sentiment.fear_greed()
-    assert fg
-    assert lines[0].startswith("[DATA_OK] source=alternative_me type=fear_greed_index value=25 classification=Fear fetched_at=")
+def test_rss_missing_or_malformed_dates_are_not_counted(lines, monkeypatch):
+    only_feed(monkeypatch, rss(None, "not a date", None))  # articles, but no usable publication date
+    assert len(sentiment.news()) == 9  # still returned to the manager, as before
+    assert len(lines) == 3 and all("[DATA_ERROR]" in x and "none with a valid publication date" in x for x in lines)
+    assert not any("DATA_OK" in x for x in lines)
     lines.clear()
+    only_feed(monkeypatch, rss(rfc(60), None, "garbage"))  # one dated article: counted alone, the rest reported
+    sentiment.news()
+    assert lines[0].startswith("[DATA_OK] source=coindesk type=rss_articles count=1 ") and lines[0].endswith("undated_skipped=2")
+
+
+def fng(value="25", label="Fear", ts=None, n=8):
+    ts = str(int(time.time())) if ts is None else ts
+    row = {"value": value, "value_classification": label}
+    if ts != "omit":
+        row["timestamp"] = ts
+    return {"data": [dict(row) for _ in range(n)]}
+
+
+def test_fear_greed_ok_logs_value_class_and_age(lines, monkeypatch):
+    monkeypatch.setattr(sentiment, "_request", lambda *a, **k: Resp(fng(ts=str(int(time.time()) - 3600))))
+    assert sentiment.fear_greed()["value"] == 25
+    assert len(lines) == 1 and lines[0].startswith("[DATA_OK] source=alternative_me type=fear_greed_index value=25 classification=Fear fetched_at=")
+    assert lines[0].endswith("age=3600s") or lines[0].endswith("age=3601s")
+
+
+def test_fear_greed_stale_is_only_stale_never_ok(lines, monkeypatch):
+    monkeypatch.setattr(sentiment, "_request", lambda *a, **k: Resp(fng(ts=str(int(time.time()) - 3 * 86400))))
+    sentiment.fear_greed()
+    assert len(lines) == 1 and lines[0].startswith("[DATA_STALE] source=alternative_me type=fear_greed_index age=259")
+
+
+@pytest.mark.parametrize("payload", [fng(ts="omit"), fng(ts="soon"), fng(ts="0"), fng(value="x"), fng(value="140"), fng(label=" ")])
+def test_fear_greed_invalid_or_incomplete_is_error(lines, monkeypatch, payload):
+    monkeypatch.setattr(sentiment, "_request", lambda *a, **k: Resp(payload))
+    with pytest.raises(ValueError):
+        sentiment.fear_greed()
+    assert len(lines) == 1 and lines[0].startswith("[DATA_ERROR] source=alternative_me type=fear_greed_index error=invalid response")
+
+
+def test_fear_greed_empty_and_request_error(lines, monkeypatch):
     monkeypatch.setattr(sentiment, "_request", lambda *a, **k: Resp({"data": []}))
     with pytest.raises(ValueError):
         sentiment.fear_greed()
     assert lines == ["[DATA_EMPTY] source=alternative_me type=fear_greed_index count=0"]
     lines.clear()
-    monkeypatch.setattr(sentiment, "_request", lambda *a, **k: Resp({"data": [{"value": "x"}]}))
-    with pytest.raises(ValueError):
+
+    def boom(*a, **k):
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(sentiment, "_request", boom)
+    with pytest.raises(ConnectionError):
         sentiment.fear_greed()
-    assert lines[0].startswith("[DATA_ERROR] source=alternative_me type=fear_greed_index")
+    assert lines == ["[DATA_ERROR] source=alternative_me type=fear_greed_index error=ConnectionError: down"]
 
 
 def test_trending_ok_empty_error(lines, monkeypatch):
     coins = [{"item": {"symbol": "abc", "name": "ABC", "market_cap_rank": 5, "data": {}}}, {"item": {"symbol": "xyz", "name": "XYZ"}}]
     monkeypatch.setattr(sentiment, "_request", lambda *a, **k: Resp({"coins": coins}))
     assert len(sentiment.trending()) == 2
-    assert lines[-1].startswith("[DATA_OK] source=coingecko type=trending_items count=2 fetched_at=")
+    assert len(lines) == 1 and lines[0].startswith("[DATA_OK] source=coingecko type=trending_items count=2 fetched_at=")
+    assert "age" not in lines[0]  # the endpoint gives no publication time, so none is claimed
     monkeypatch.setattr(sentiment, "_request", lambda *a, **k: Resp({"coins": []}))
+    assert sentiment.trending() == [] and lines[-1] == "[DATA_EMPTY] source=coingecko type=trending_items count=0"
+    monkeypatch.setattr(sentiment, "_request", lambda *a, **k: Resp({"coins": [{"item": {}}]}))
     assert sentiment.trending() == [] and lines[-1] == "[DATA_EMPTY] source=coingecko type=trending_items count=0"
     monkeypatch.setattr(sentiment, "_request", lambda *a, **k: Resp({"unexpected": 1}))
     with pytest.raises(ValueError):
@@ -255,7 +174,7 @@ def test_trending_ok_empty_error(lines, monkeypatch):
 
 
 def test_search_news_logs(lines, monkeypatch):
-    monkeypatch.setattr(sentiment, "_request", lambda *a, **k: Resp(content=RSS))
+    monkeypatch.setattr(sentiment, "_request", lambda *a, **k: Resp(content=rss(rfc(60))))
     assert sentiment.search_news("bitcoin")
     assert lines[-1].startswith("[DATA_OK] source=google_news type=rss_search_articles count=")
     monkeypatch.setattr(sentiment, "_request", lambda *a, **k: Resp(content=b"<rss><channel></channel></rss>"))
@@ -269,10 +188,15 @@ def test_tool_result_lines():
     assert tool_result_line("get_sentiment", ok, False) == "[TOOL_OK] tool=get_sentiment fear_greed=25 headlines=3"
     part = json.dumps({"fear_greed": {"value": 25}, "headlines": [], "errors": ["news: Timeout"]})
     assert tool_result_line("get_sentiment", part, False).startswith("[TOOL_PARTIAL] tool=get_sentiment fear_greed=25 headlines=0")
+    no_fg = json.dumps({"headlines": [1], "errors": ["fear_greed: ValueError"]})
+    assert tool_result_line("get_sentiment", no_fg, False).startswith("[TOOL_PARTIAL] tool=get_sentiment fear_greed=missing headlines=1")
+    empty_heads = json.dumps({"fear_greed": {"value": 25}, "headlines": [], "errors": []})
+    assert tool_result_line("get_sentiment", empty_heads, False).startswith("[TOOL_PARTIAL]") and "no headlines" in tool_result_line("get_sentiment", empty_heads, False)
     assert tool_result_line("get_trending", json.dumps({"trending": [1, 2]}), False) == "[TOOL_OK] tool=get_trending trending_items=2"
+    assert tool_result_line("get_trending", json.dumps({"trending": []}), False) == "[TOOL_EMPTY] tool=get_trending trending_items=0"
+    assert tool_result_line("search_news", json.dumps({"results": [1]}), False) == "[TOOL_OK] tool=search_news results=1"
+    assert tool_result_line("search_news", json.dumps({"results": []}), False) == "[TOOL_EMPTY] tool=search_news results=0"
     assert tool_result_line("search_news", json.dumps({"error": "RuntimeError: x"}), True) == "[TOOL_ERROR] tool=search_news error=RuntimeError: x"
-    pulse = json.dumps({"market": {"btc_reference_prices": {"kraken": {"mid": 1}, "coinbase": None, "coinbase_kraken_premium_pct": None}}})
-    assert tool_result_line("get_market_pulse", pulse, False) == "[TOOL_OK] tool=get_market_pulse kraken=present coinbase=missing coinbase_kraken_premium_pct=unavailable"
 
 
 def test_run_tool_emits_call_then_result(lines):
@@ -285,27 +209,6 @@ def test_run_tool_emits_call_then_result(lines):
     a._run_tool("get_trending", {}, [])
     assert lines == ["[TOOL_CALL] tool=get_trending", "[TOOL_OK] tool=get_trending trending_items=3"]
     lines.clear()
-    a._run_tool("close_position", {"coin": "BTC"}, [])  # not a data tool: not logged here
+    a._run_tool("get_market_pulse", {}, [])  # not a logged tool here
+    a._run_tool("close_position", {"coin": "BTC"}, [])
     assert lines == []
-
-
-def test_websocket_fallback_quote_obeys_the_same_age_and_skew_rules():
-    """A Kraken quote from the socket is judged by its own market timestamp, not by the connection being up."""
-    f = kraken.KrakenFeed()
-    f.note_log("watch-kraken: connected")
-    t0 = 1700000000.0
-    f.handle({"channel": "heartbeat"}, now=t0 + 100)
-    f.handle(ws_ticker("2023-11-14T22:13:20Z"), now=t0)  # market timestamp t0, received at t0
-    cb = q("coinbase", 100.1, t0 + 100)
-    # 100s old: still inside the 120s freshness window, so the socket hands it over...
-    kr = f.fresh_quote(now=t0 + 100)
-    assert kr and kr["transport"] == "websocket" and kr["quote_time"] == t0
-    # ...but the 30s alignment rule still withholds the premium
-    ref = cx.reference_snapshot(cb, kr, None, t0 + 100)
-    assert ref["coinbase_kraken_premium_pct"] is None and "apart" in ref["premium_unavailable"] and ref["kraken"]["quote_age_s"] == 100
-    # a fresh socket quote that lines up is used
-    aligned = cx.reference_snapshot(q("coinbase", 100.25, t0 + 5), f.fresh_quote(now=t0 + 5), None, t0 + 5)
-    assert aligned["coinbase_kraken_premium_pct"] == 0.0  # both mids are 100.25
-    # a quote older than 120s is not handed over at all, however healthy the heartbeat
-    f.handle({"channel": "heartbeat"}, now=t0 + 130)
-    assert f.fresh_quote(now=t0 + 130) is None

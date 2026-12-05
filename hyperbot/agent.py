@@ -142,11 +142,11 @@ def openai_tools(defs: list[dict]) -> list[dict]:
 
 # Tools whose real invocation (and outcome) is logged, so "the manager reads this source" is something the logs show
 # rather than something assumed from the tool being registered.
-LOGGED_TOOLS = ("get_sentiment", "get_trending", "search_news", "get_market_pulse")
+LOGGED_TOOLS = ("get_sentiment", "get_trending", "search_news")
 
 
 def tool_result_line(name: str, out: str, is_error: bool) -> str:
-    """[TOOL_OK] / [TOOL_PARTIAL] / [TOOL_ERROR] for one finished call. Only counts and short values, never content."""
+    """[TOOL_OK] / [TOOL_PARTIAL] / [TOOL_EMPTY] / [TOOL_ERROR] for one finished call. Only counts and short values, never content."""
     try:
         r = json.loads(out)
     except ValueError:
@@ -156,25 +156,22 @@ def tool_result_line(name: str, out: str, is_error: bool) -> str:
     if is_error or "error" in r:
         reason = " ".join(str(r.get("error", "tool failed")).split())[:160]
         return f"[TOOL_ERROR] tool={name} error={reason}"
+    # TOOL_OK means the tool ran AND delivered the data it exists to deliver; running with nothing useful is not success.
     if name == "get_sentiment":
-        fg = (r.get("fear_greed") or {}).get("value", "n/a")
-        fields = f"fear_greed={fg} headlines={len(r.get('headlines') or [])}"
+        fg = (r.get("fear_greed") or {}).get("value")
+        heads = len(r.get("headlines") or [])
+        fields = f"fear_greed={'missing' if fg is None else fg} headlines={heads}"
         errs = r.get("errors") or []
-        if errs:  # part of the snapshot failed: say which parts, do not call it a clean success
-            return f"[TOOL_PARTIAL] tool={name} {fields} failed_parts={len(errs)} ({'; '.join(str(e).split(':')[0] for e in errs)})"
+        if errs or fg is None or heads == 0:  # a part failed or came back empty: say so, do not call it a clean success
+            why = "; ".join(str(e).split(":")[0] for e in errs) or ("no fear_greed" if fg is None else "no headlines")
+            return f"[TOOL_PARTIAL] tool={name} {fields} ({why})"
         return f"[TOOL_OK] tool={name} {fields}"
     if name == "get_trending":
-        return f"[TOOL_OK] tool={name} trending_items={len(r.get('trending') or [])}"
+        n = len(r.get("trending") or [])
+        return f"[TOOL_{'OK' if n else 'EMPTY'}] tool={name} trending_items={n}"
     if name == "search_news":
-        return f"[TOOL_OK] tool={name} results={len(r.get('results') or [])}"
-    if name == "get_market_pulse":
-        ref = (r.get("market") or {}).get("btc_reference_prices")
-        if ref is None:
-            return f"[TOOL_OK] tool={name} btc_reference_prices=absent"
-        prem = ref.get("coinbase_kraken_premium_pct")
-        return (f"[TOOL_OK] tool={name} kraken={'present' if ref.get('kraken') else 'missing'} "
-                f"coinbase={'present' if ref.get('coinbase') else 'missing'} "
-                f"coinbase_kraken_premium_pct={'unavailable' if prem is None else prem}")
+        n = len(r.get("results") or [])
+        return f"[TOOL_{'OK' if n else 'EMPTY'}] tool={name} results={n}"
     return f"[TOOL_OK] tool={name}"
 
 
