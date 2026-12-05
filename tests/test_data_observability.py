@@ -287,3 +287,25 @@ def test_run_tool_emits_call_then_result(lines):
     lines.clear()
     a._run_tool("close_position", {"coin": "BTC"}, [])  # not a data tool: not logged here
     assert lines == []
+
+
+def test_websocket_fallback_quote_obeys_the_same_age_and_skew_rules():
+    """A Kraken quote from the socket is judged by its own market timestamp, not by the connection being up."""
+    f = kraken.KrakenFeed()
+    f.note_log("watch-kraken: connected")
+    t0 = 1700000000.0
+    f.handle({"channel": "heartbeat"}, now=t0 + 100)
+    f.handle(ws_ticker("2023-11-14T22:13:20Z"), now=t0)  # market timestamp t0, received at t0
+    cb = q("coinbase", 100.1, t0 + 100)
+    # 100s old: still inside the 120s freshness window, so the socket hands it over...
+    kr = f.fresh_quote(now=t0 + 100)
+    assert kr and kr["transport"] == "websocket" and kr["quote_time"] == t0
+    # ...but the 30s alignment rule still withholds the premium
+    ref = cx.reference_snapshot(cb, kr, None, t0 + 100)
+    assert ref["coinbase_kraken_premium_pct"] is None and "apart" in ref["premium_unavailable"] and ref["kraken"]["quote_age_s"] == 100
+    # a fresh socket quote that lines up is used
+    aligned = cx.reference_snapshot(q("coinbase", 100.25, t0 + 5), f.fresh_quote(now=t0 + 5), None, t0 + 5)
+    assert aligned["coinbase_kraken_premium_pct"] == 0.0  # both mids are 100.25
+    # a quote older than 120s is not handed over at all, however healthy the heartbeat
+    f.handle({"channel": "heartbeat"}, now=t0 + 130)
+    assert f.fresh_quote(now=t0 + 130) is None
