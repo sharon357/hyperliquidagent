@@ -33,6 +33,7 @@ from typing import Callable
 import numpy as np
 import requests
 
+from . import datalog
 from .config import sprint_min_profit
 from .recorder import BINANCE_BOOK_URL, BINANCE_MARKET_URL, WS_URL, binance_symbol
 from .risk import AICostLedger, utc_now
@@ -241,8 +242,9 @@ class MarketWatcher:
         self.acted = saved.get("acted") or {"day": "", "count": 0, "by_coin": {}}  # caps survive restarts
         self._bn_coin: dict[str, str] = {}
         self._bs_coin: dict[str, str] = {}
-        self.market: dict = {}  # slow context: funding across venues, Coinbase premium, DVOL, ratios, session
+        self.market: dict = {}  # slow context: funding across venues, BTC reference prices and Coinbase-Kraken premium, DVOL, ratios, session
         self.ratios: dict = {}
+        self.kraken = None  # KrakenFeed, started by _poll_context
 
     # ------------------------------------------------------------------ feeds
     def _on_hl(self, msg: dict) -> list:
@@ -829,13 +831,16 @@ class MarketWatcher:
         return best
 
     def _poll_context(self) -> None:
-        """Once a minute: Hyperliquid funding and open interest, funding on HL / Binance / Bybit, the Coinbase
-        premium and Deribit DVOL. Every 15 minutes: Binance long/short ratios. Each source fails on its own."""
+        """Once a minute: Hyperliquid funding and open interest, funding on HL / Binance / Bybit, BTC/USD on Coinbase and
+        Kraken with their premium, and Deribit DVOL. Every 15 minutes: Binance long/short ratios. Each source fails on its own."""
         from . import context as cx
         from .data import HLData
 
+        from .kraken import KrakenFeed, fetch_rest
+
         data = HLData()
         last_ratios = 0.0
+        self.kraken = KrakenFeed(self.stop, self.log).start()  # read-only reference feed: never an execution source
         while not self.stop.is_set():
             now = time.time()
             try:
@@ -852,16 +857,33 @@ class MarketWatcher:
                 market["funding_by_venue_annual_pct"] = {c: pf[c] for c in self.coins if c in pf}
             except Exception:
                 pass
-            prem = {}
-            for coin, product in (("BTC", "BTC-USD"), ("ETH", "ETH-USD")):
-                try:
-                    bn = self.book.px.get(("bn", coin))
-                    ref = bn[-1][1] if bn else cx.binance_spot_mid(coin + "USDT")
-                    prem[coin] = round(cx.coinbase_premium_bp(cx.coinbase_mid(product), ref), 1)
-                except Exception:
-                    pass
-            if prem:
-                market["coinbase_premium_bp"] = prem
+            # BTC/USD reference prices and the Coinbase-Kraken premium. Each source is read and logged on its own;
+            # a missing or stale leg leaves the premium out (with the reason) instead of guessing.
+            cb = kr = None
+            try:
+                cb = cx.coinbase_ticker("BTC-USD")
+            except Exception:
+                pass  # coinbase_ticker has already logged the failure
+            try:
+                kr = fetch_rest()
+            except Exception:
+                kr = None  # fetch_rest has already logged the failure
+            ws_health = self.kraken.report()
+            if kr is None:
+                kr = self.kraken.fresh_quote()  # REST failed: fall back to the live socket only if its ticker is current
+            hl = self.book.px.get(("hl", "BTC"))
+            ref = cx.reference_snapshot(cb, kr, hl[-1][1] if hl else None)
+            ref["data_health"] = {
+                "kraken_websocket": ws_health,
+                "coinbase_ok": cb is not None,
+                "kraken_rest_ok": bool(kr and kr.get("transport") == "rest"),
+            }
+            if ref["coinbase_kraken_premium_pct"] is not None:
+                datalog.data_ok("coinbase_kraken", "premium_pct", value=ref["coinbase_kraken_premium_pct"],
+                                after={"coinbase_mid": round(cb["mid"], 2), "kraken_mid": round(kr["mid"], 2)})
+            else:
+                datalog.data_error("coinbase_kraken", "premium_pct", ref.get("premium_unavailable", "unavailable"))
+            market["btc_reference_prices"] = ref
             vols = {}
             for cur in ("BTC", "ETH"):
                 try:
