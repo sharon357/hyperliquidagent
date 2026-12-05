@@ -14,6 +14,7 @@ from typing import Callable
 
 from openai import APIConnectionError, APIStatusError, AuthenticationError, OpenAI, RateLimitError
 
+from . import datalog
 from .backtest import BacktestConfig
 from .config import Settings
 from .data import HLData, interval_ms, load_history
@@ -137,6 +138,44 @@ def openai_tools(defs: list[dict]) -> list[dict]:
         for t in defs
     ]
 
+
+
+# Tools whose real invocation (and outcome) is logged, so "the manager reads this source" is something the logs show
+# rather than something assumed from the tool being registered.
+LOGGED_TOOLS = ("get_sentiment", "get_trending", "search_news", "get_market_pulse")
+
+
+def tool_result_line(name: str, out: str, is_error: bool) -> str:
+    """[TOOL_OK] / [TOOL_PARTIAL] / [TOOL_ERROR] for one finished call. Only counts and short values, never content."""
+    try:
+        r = json.loads(out)
+    except ValueError:
+        r = {}
+    if not isinstance(r, dict):
+        r = {}
+    if is_error or "error" in r:
+        reason = " ".join(str(r.get("error", "tool failed")).split())[:160]
+        return f"[TOOL_ERROR] tool={name} error={reason}"
+    if name == "get_sentiment":
+        fg = (r.get("fear_greed") or {}).get("value", "n/a")
+        fields = f"fear_greed={fg} headlines={len(r.get('headlines') or [])}"
+        errs = r.get("errors") or []
+        if errs:  # part of the snapshot failed: say which parts, do not call it a clean success
+            return f"[TOOL_PARTIAL] tool={name} {fields} failed_parts={len(errs)} ({'; '.join(str(e).split(':')[0] for e in errs)})"
+        return f"[TOOL_OK] tool={name} {fields}"
+    if name == "get_trending":
+        return f"[TOOL_OK] tool={name} trending_items={len(r.get('trending') or [])}"
+    if name == "search_news":
+        return f"[TOOL_OK] tool={name} results={len(r.get('results') or [])}"
+    if name == "get_market_pulse":
+        ref = (r.get("market") or {}).get("btc_reference_prices")
+        if ref is None:
+            return f"[TOOL_OK] tool={name} btc_reference_prices=absent"
+        prem = ref.get("coinbase_kraken_premium_pct")
+        return (f"[TOOL_OK] tool={name} kraken={'present' if ref.get('kraken') else 'missing'} "
+                f"coinbase={'present' if ref.get('coinbase') else 'missing'} "
+                f"coinbase_kraken_premium_pct={'unavailable' if prem is None else prem}")
+    return f"[TOOL_OK] tool={name}"
 
 
 def retry_note(last_error: str, actions: list) -> str:
@@ -335,7 +374,12 @@ class TradingAgent:
 
     def _run_tool(self, name: str, args: dict, actions: list) -> tuple[str, bool]:
         self.on_event("tool", f"{name} {json.dumps(args)}")
+        logged = name in LOGGED_TOOLS
+        if logged:
+            datalog.sink(f"[TOOL_CALL] tool={name}")
         out, err = self.dispatch(name, args)
+        if logged:
+            datalog.sink(tool_result_line(name, out, err))
         if name in self.action_tools:
             actions.append({"tool": name, "input": args, "result": json.loads(out)})
             self.on_event("action", out)
