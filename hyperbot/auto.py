@@ -404,7 +404,7 @@ class PortfolioRunner:
         self.review_requested: str | None = None  # set when a stop, target or time limit closes a position
         self.owner_review: str | None = None  # set through the API when the owner asks for a review now
         self.watcher = None  # the order-book watcher, when one runs in this process
-        self.watcher_event: str | None = None  # set by the order-book watcher when an event is worth a review
+        self.watcher_event: list[dict] | str | None = None  # typed, timestamped events; str retained for compatibility
 
     def _day_state(self) -> dict:
         """Today's record for the day-trading sleeve. Profit restarts at each UTC midnight; open exposure carries over."""
@@ -1968,6 +1968,36 @@ class AutoPilot:
         self.log(f"BANK AND STOP: {why}")
         return True
 
+    def _copy_roster_position_live(self) -> tuple[bool, str]:
+        """Recheck a queued copy-roster nudge against the current playbook, copy signal and exchange position.
+
+        Exchange positions are netted by coin, so the copy signal and matching net position side are both
+        required; a playbook allocation alone is not evidence that a copy position is live.
+        """
+        try:
+            with self.lock:
+                allocations = (load_playbook(self.s) or {}).get("allocations", [])
+                legs = self.runner.state.get("copy_legs", {})
+                acct = self.executor.account()
+                for allocation in allocations:
+                    strategy = allocation.get("strategy")
+                    if strategy not in ("copy_long", "copy_short"):
+                        continue
+                    coin = str(allocation.get("coin") or "").upper()
+                    side = 1 if strategy == "copy_long" else -1
+                    wallet = str((allocation.get("params") or {}).get("wallet") or "").lower()
+                    key = f"{wallet}|{coin}|{side}"
+                    leg = legs.get(key) or {}
+                    position = acct.positions.get(coin)
+                    if (not leg.get("done") and float(leg.get("last") or 0.0) == float(side)
+                            and position is not None and position.size != 0
+                            and (1 if position.size > 0 else -1) == side):
+                        return True, f"{coin} {strategy} signal is active and the exchange position is on the same side"
+        except Exception as exc:
+            # An unavailable or inconsistent read must never cause a risk event to be discarded.
+            return False, f"revalidation unavailable ({type(exc).__name__})"
+        return False, "no active copy leg with a matching live exchange position"
+
     def tick(self) -> list[dict]:
         if self._bank_and_stop():
             return []  # parked for the owner: no trading, no paid reviews
@@ -2032,7 +2062,27 @@ class AutoPilot:
             if abs(move) >= self.s.review_move_pct:
                 event = f"the account has {'gained' if move > 0 else 'lost'} {abs(move):.1f}% of its equity (now ${equity:,.2f}) since your last review"
                 ask = self.MOVE_ASK
-        watched, self.runner.watcher_event = self.runner.watcher_event, None
+        with self.lock:
+            queued_watcher, self.runner.watcher_event = self.runner.watcher_event, None
+        if isinstance(queued_watcher, str):
+            queued_watcher = [{"type": "legacy", "created_at": time.time(), "message": queued_watcher}]
+        kept_events = []
+        for queued in queued_watcher or []:
+            kind = str(queued.get("type") or "legacy")
+            created_at = float(queued.get("created_at") or time.time())
+            age = max(0.0, time.time() - created_at)
+            if kind == "copy_roster":
+                live, reason = self._copy_roster_position_live()
+                if live:
+                    self.log(f"watcher event: type=copy_roster outcome=discarded_stale age={age:.1f}s reason={reason}")
+                    continue
+            kept_events.append(queued)
+        watched_types = ",".join(str(e.get("type") or "legacy") for e in kept_events)
+        watched = "; ALSO: ".join(str(e.get("message") or "") for e in kept_events if e.get("message"))
+        if kept_events:
+            outcome = "combined" if len(kept_events) > 1 else "reviewing"
+            age = max(0.0, time.time() - min(float(e.get("created_at") or time.time()) for e in kept_events))
+            self.log(f"watcher events: outcome={outcome} types={watched_types} age={age:.1f}s")
         asked, self.runner.owner_review = self.runner.owner_review, None
         if asked and time.time() - self.last_owner_review < self.OWNER_REVIEW_GAP:
             # A review the owner asked for ran a few minutes ago: this one waits its turn (it is kept, not dropped).
@@ -2054,6 +2104,8 @@ class AutoPilot:
             self.runner.state.update(last_review_equity=equity, last_review_profit=profit)
             self.log(f"the owner asked for a review ({asked}): reviewing now")
             self.manage(card, False, event=f"the owner asked for a review now: {asked}", ask=self.OWNER_ASK)
+            if watched:
+                self.log(f"watcher events: outcome=reviewed types={watched_types} via=owner_review")
             with self.lock:
                 results = self.runner.step(load_playbook(self.s))
         elif watched:
@@ -2064,6 +2116,7 @@ class AutoPilot:
             self.runner.state.update(last_review_equity=equity, last_review_profit=profit)
             self.log(f"watcher event: {watched}: reviewing now")
             self.manage(card, False, event=f"the order-book watcher reports: {watched}", ask=self.WATCH_ASK)
+            self.log(f"watcher events: outcome=reviewed types={watched_types}")
             with self.lock:
                 results = self.runner.step(load_playbook(self.s))
         elif event and time.time() - self.last_event_review >= self.event_cooldown:

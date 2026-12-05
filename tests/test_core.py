@@ -3209,3 +3209,80 @@ def test_retry_note_separates_live_actions_from_failed_calls():
     assert "now live: close_position" in note and "set_playbook" not in note.split("FAILED")[0]
     assert "FAILED and changed nothing: set_playbook" in note and "disk full" in note
     assert "now live: nothing" in retry_note("x", [acts[1]])
+
+
+
+def test_watcher_queues_typed_timestamped_events_without_losing_risk_events(tmp_path):
+    w, _ = _watcher(tmp_path, {})
+    w._post_event("No copy trade is on", event_type="copy_roster")
+    w._post_event("the sprint was cut", event_type="sprint_cut")
+    queued = w.pilot.runner.watcher_event
+    assert [e["type"] for e in queued] == ["copy_roster", "sprint_cut"]
+    assert all(e["created_at"] > 0 for e in queued)
+    assert [e["message"] for e in queued] == ["No copy trade is on", "the sprint was cut"]
+
+
+def test_copy_roster_revalidation_requires_playbook_signal_and_live_exchange_position(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    wallet = "0x" + "a" * 40
+    allocation = {"coin": "BTC", "strategy": "copy_short", "params": {"wallet": wallet}}
+    monkeypatch.setattr(auto, "load_playbook", lambda settings: {"allocations": [allocation]})
+    pilot.runner.state["copy_legs"] = {f"{wallet}|BTC|-1": {"last": -1.0}}
+    monkeypatch.setattr(pilot.executor, "account", lambda: AccountState(
+        1000.0, 1000.0, 0.0, {"BTC": Position("BTC", -0.01, 100000.0, 100000.0)}
+    ))
+    live, reason = pilot._copy_roster_position_live()
+    assert live and "copy_short" in reason
+
+    monkeypatch.setattr(pilot.executor, "account", lambda: AccountState(
+        1000.0, 1000.0, 0.0, {"BTC": Position("BTC", 0.01, 100000.0, 100000.0)}
+    ))
+    live, _ = pilot._copy_roster_position_live()
+    assert not live
+
+
+def test_tick_discards_only_stale_copy_roster_and_still_reviews_risk_event(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    seen, logs = [], []
+    pilot.log = logs.append
+    monkeypatch.setattr(pilot, "manage", lambda card, fresh, event=None, ask=None: seen.append(event))
+    monkeypatch.setattr(pilot, "_copy_roster_position_live", lambda: (True, "BTC copy_short is live"))
+    monkeypatch.setattr(auto, "load_scorecard", lambda settings: {"generated": auto.utc_now().isoformat(), "rows": []})
+    monkeypatch.setattr(pilot.runner, "step", lambda playbook: [])
+    pilot.last_review = time.time()
+    pilot.runner.watcher_event = [
+        {"type": "copy_roster", "created_at": time.time() - 5, "message": "No copy trade is on"},
+        {"type": "sprint_cut", "created_at": time.time() - 4, "message": "the BTC sprint was cut"},
+    ]
+    pilot.tick()
+    assert len(seen) == 1
+    assert "the BTC sprint was cut" in seen[0]
+    assert "No copy trade is on" not in seen[0]
+    assert any("outcome=discarded_stale" in line for line in logs)
+    assert any("outcome=reviewed" in line for line in logs)
+
+
+def test_tick_skips_second_review_when_only_copy_roster_event_is_stale(stack, monkeypatch):
+    from hyperbot import auto
+
+    s, data, broker, ex = stack
+    pilot = auto.AutoPilot(s, ex, use_llm=False, log=lambda m: None)
+    seen, logs = [], []
+    pilot.log = logs.append
+    monkeypatch.setattr(pilot, "manage", lambda card, fresh, event=None, ask=None: seen.append(event))
+    monkeypatch.setattr(pilot, "_copy_roster_position_live", lambda: (True, "BTC copy_short is live"))
+    monkeypatch.setattr(auto, "load_scorecard", lambda settings: {"generated": auto.utc_now().isoformat(), "rows": []})
+    monkeypatch.setattr(pilot.runner, "step", lambda playbook: [])
+    pilot.last_review = time.time()
+    pilot.runner.watcher_event = [
+        {"type": "copy_roster", "created_at": time.time() - 5, "message": "No copy trade is on"}
+    ]
+    pilot.tick()
+    assert seen == []
+    assert any("outcome=discarded_stale" in line for line in logs)
