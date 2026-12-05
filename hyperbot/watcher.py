@@ -819,6 +819,7 @@ class MarketWatcher:
             return done[0]
         if best:
             self.spent["usd"] += best["review_cost_usd"]
+            others = [e["what"] for e in evs if e is not best and e.get("worth_a_review")]
             additional = [
                 {"type": e["kind"], "message": f"Also: {e['what']}"}
                 for e in evs if e is not best and e.get("worth_a_review")

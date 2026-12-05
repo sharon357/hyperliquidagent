@@ -1113,6 +1113,14 @@ def _watcher(tmp_path, positions, **settings):
     return w, journal
 
 
+def _watcher_event_text(runner):
+    """Return human-readable watcher messages from the structured event queue."""
+    pending = runner.watcher_event
+    if isinstance(pending, str):
+        return pending
+    return " ".join(str(event.get("message") or "") for event in (pending or []))
+
+
 def _feed(w, venue, coin, prices, start=1_000_000):
     for i, px in enumerate(prices):
         w.book.quote(venue, coin, (start + i) * 1000, px)
@@ -1126,7 +1134,7 @@ def test_watcher_wakes_the_manager_when_the_stake_is_worth_a_review(tmp_path):
     now = _feed(w, "hl", "BTC", quiet + [100.0 - 0.034 * k for k in range(1, 31)])
     ev = w.decide(now)
     assert ev and ev["kind"] == "fast_move" and ev["move_pct"] > 0.9 and ev["at_stake_usd"] > 5
-    assert w.wake.is_set() and "BTC moved" in w.pilot.runner.watcher_event
+    assert w.wake.is_set() and "BTC moved" in _watcher_event_text(w.pilot.runner)
     assert [e["event"] for e in journal.tail(5, kind="watcher")] == ["fast_move"]
     w.wake.clear()
     assert w.decide(now + 1) is None and not w.wake.is_set()  # the same event is not raised twice in ten minutes
@@ -1205,7 +1213,7 @@ def test_watcher_closes_a_trend_trade_on_a_big_fast_move_and_tells_the_manager(s
     assert ev and ev["acted"] is True
     assert "BTC" not in broker.account().positions  # the code closed it
     assert runner.cooling("BTC") == 1 and runner.state["cooldown"]["BTC"]["until"] > time.time() + 3.9 * 3600
-    assert "CLOSED BTC" in runner.watcher_event and w.wake.is_set()
+    assert "CLOSED BTC" in _watcher_event_text(runner) and w.wake.is_set()
     assert ex.journal.tail(5, kind="watcher_action")[-1]["done"] is True
     # The runner does not mistake our own close for a stop-out, and does not re-buy the long while it cools down.
     out = runner.step({"allocations": [{"coin": "BTC", "interval": "1h", "strategy": "x", "params": {}, "weight": 0.5, "stop_loss_pct": 3.0}]})
@@ -1272,7 +1280,7 @@ def test_watcher_daily_cap_on_closes(stack, monkeypatch):
     now = _feed(w, "hl", "BTC", quiet + [100.0 - 0.034 * k for k in range(1, 31)])
     w.decide(now)
     assert "BTC" in broker.account().positions  # capped: no close, the manager is asked instead
-    assert "BTC moved" in (pilot.runner.watcher_event or "")
+    assert "BTC moved" in _watcher_event_text(pilot.runner)
 
 
 def test_watcher_per_coin_cap_on_closes(stack):
@@ -1294,7 +1302,7 @@ def test_watcher_per_coin_cap_on_closes(stack):
     now = _feed(w, "hl", "BTC", quiet + [100.0 - 0.034 * k for k in range(1, 31)])
     w.decide(now)
     assert "BTC" in broker.account().positions  # third close on one coin: left to the manager instead
-    assert "BTC moved" in (pilot.runner.watcher_event or "")
+    assert "BTC moved" in _watcher_event_text(pilot.runner)
 
 
 def test_bank_status_matches_when_the_bank_fires(stack, monkeypatch):
@@ -1615,7 +1623,7 @@ def test_watcher_reports_a_winner_once_and_a_sprint_turning_against_us(tmp_path)
     w, journal = _watcher(tmp_path, {"BTC": Position("BTC", 20.0, 100.0, 100.0)})
     now = _feed(w, "hl", "BTC", [100.0] * 5 + [101.2])  # long +1.2%
     ev = w.decide(now)
-    assert ev and ev["kind"] == "winner" and "sprint" in w.pilot.runner.watcher_event
+    assert ev and ev["kind"] == "winner" and "sprint" in _watcher_event_text(w.pilot.runner)
     w.wake.clear()
     assert w.decide(now + 700) is None and not w.wake.is_set()  # the same position is reported once
     # a sprint is now running on it (no saved playbook, so its stop is the 3% maximum): price runs to 102, then
@@ -1674,7 +1682,7 @@ def test_watcher_cuts_a_sprint_that_turns_hard_against_us(stack, monkeypatch):
     assert ev and ev["kind"] == "sprint_cut"
     left = broker.account().positions["BTC"].notional
     assert left < big * broker.account().equity * 0.5 and left > 0  # back to the base position, not closed
-    assert "CUT the sprint on BTC" in runner.watcher_event
+    assert "CUT the sprint on BTC" in _watcher_event_text(runner)
 
 
 def _sprint_book(s, monkeypatch, auto, base_sig=1.0):
@@ -3254,6 +3262,7 @@ def test_tick_discards_only_stale_copy_roster_and_still_reviews_risk_event(stack
     monkeypatch.setattr(pilot, "manage", lambda card, fresh, event=None, ask=None: seen.append(event))
     monkeypatch.setattr(pilot, "_copy_roster_position_live", lambda: (True, "BTC copy_short is live"))
     monkeypatch.setattr(auto, "load_scorecard", lambda settings: {"generated": auto.utc_now().isoformat(), "rows": []})
+    monkeypatch.setattr(auto, "load_playbook", lambda settings: {"allocations": []})
     monkeypatch.setattr(pilot.runner, "step", lambda playbook: [])
     pilot.last_review = time.time()
     pilot.runner.watcher_event = [
@@ -3278,6 +3287,7 @@ def test_tick_skips_second_review_when_only_copy_roster_event_is_stale(stack, mo
     monkeypatch.setattr(pilot, "manage", lambda card, fresh, event=None, ask=None: seen.append(event))
     monkeypatch.setattr(pilot, "_copy_roster_position_live", lambda: (True, "BTC copy_short is live"))
     monkeypatch.setattr(auto, "load_scorecard", lambda settings: {"generated": auto.utc_now().isoformat(), "rows": []})
+    monkeypatch.setattr(auto, "load_playbook", lambda settings: {"allocations": []})
     monkeypatch.setattr(pilot.runner, "step", lambda playbook: [])
     pilot.last_review = time.time()
     pilot.runner.watcher_event = [
