@@ -134,6 +134,15 @@ def _banner(settings: Settings, dry_run: bool) -> None:
     console.print(f"[bold {color}]mode: {label}[/bold {color}]  coins: {', '.join(settings.coins)}")
 
 
+def pnl_line(equity: float, pnl: dict) -> str:
+    """Equity and profit for the tick log. Trading PnL (equity minus deposits, after fees and funding) always;
+    the AI bill and the net figure only once there is an AI cost to subtract."""
+    line = f"equity ${equity:,.2f}, trading PnL ${pnl['trading_pnl_usd']:+,.2f}"
+    if float(pnl.get("ai_cost_usd") or 0) > 0:
+        line += f", AI cost ${pnl['ai_cost_usd']:.2f}, net ${pnl['net_pnl_usd']:+,.2f}"
+    return line
+
+
 # ---------------------------------------------------------------- research
 @app.command()
 def strategies():
@@ -575,7 +584,7 @@ def auto(
                     f"{r.get('error') or r.get('risk_notes') or ''} {r.get('protection_errors') or ''}".strip()
                 )
         console.log(
-            f"equity ${acct.equity:,.2f}, net PnL after AI cost ${pnl['net_pnl_usd']:+,.2f} (AI ${pnl['ai_cost_usd']:.2f}), {len(acct.positions)} position(s), "
+            f"{pnl_line(acct.equity, pnl)}, {len(acct.positions)} position(s), "
             + (", ".join(f"{r['coin']} {r['target_fraction']:+.2f} {r['status']}" for r in moved) or "no changes")
         )
 
@@ -825,7 +834,7 @@ def serve(
                     pnl = executor.pnl_report(acct.equity)
                 moved = [r for r in results if r["status"] not in ("hold", "noop")]
                 console.log(
-                    f"equity ${acct.equity:,.2f}, net PnL after AI cost ${pnl['net_pnl_usd']:+,.2f}, {len(acct.positions)} position(s), "
+                    f"{pnl_line(acct.equity, pnl)}, {len(acct.positions)} position(s), "
                     + (", ".join(f"{r['coin']} {r['target_fraction']:+.2f} {r['status']}" for r in moved) or "no changes")
                 )
             except Exception as e:  # keep the API up and try again next tick
