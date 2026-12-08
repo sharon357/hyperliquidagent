@@ -3409,3 +3409,12 @@ def test_tick_skips_second_review_when_only_copy_roster_event_is_stale(stack, mo
     pilot.tick()
     assert seen == []
     assert any("outcome=discarded_stale" in line for line in logs)
+
+
+def test_tick_log_shows_trading_pnl_and_ai_cost_only_when_there_is_one():
+    from hyperbot.cli import pnl_line
+
+    no_ai = {"trading_pnl_usd": 3.04, "ai_cost_usd": 0.0, "net_pnl_usd": 3.04}
+    assert pnl_line(82.09, no_ai) == "equity $82.09, trading PnL $+3.04"
+    with_ai = {"trading_pnl_usd": 5.0, "ai_cost_usd": 1.96, "net_pnl_usd": 3.04}
+    assert pnl_line(82.09, with_ai) == "equity $82.09, trading PnL $+5.00, AI cost $1.96, net $+3.04"
