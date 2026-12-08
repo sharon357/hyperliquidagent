@@ -1229,6 +1229,7 @@ def test_watcher_closes_a_trend_trade_on_a_big_fast_move_and_tells_the_manager(s
     from hyperbot.watcher import MarketWatcher
 
     s, data, broker, ex = stack
+    s.watch_act_max_stop_pct = 0.0  # the original rule: every trend trade, whatever its stop
     monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
     monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))  # the strategy still says long
     assert ex.set_target("BTC", 2000.0, stop_loss_pct=5.0, source="test")["status"] == "executed"
@@ -1252,6 +1253,33 @@ def test_watcher_closes_a_trend_trade_on_a_big_fast_move_and_tells_the_manager(s
     assert "BTC" not in broker.account().positions and runner.review_requested is None
 
 
+@pytest.mark.parametrize("stop, cut", [(5.0, False), (1.5, True)])
+def test_watcher_leaves_wide_stop_trend_legs_to_their_stops(stack, monkeypatch, stop, cut):
+    import threading
+    import types
+
+    from hyperbot import auto
+    from hyperbot.watcher import MarketWatcher
+
+    s, data, broker, ex = stack
+    s.watch_act_max_stop_pct = 2.0
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    assert ex.set_target("BTC", 2000.0, stop_loss_pct=stop, source="test")["status"] == "executed"
+    runner = auto.PortfolioRunner(s, ex)
+    runner.state["applied"]["BTC"] = 1
+    pilot = types.SimpleNamespace(lock=threading.Lock(), executor=ex, runner=runner)
+    w = MarketWatcher(s, pilot, log=lambda m: None, binance=False)
+    w.trend_side = lambda coin: 1
+    w._positions_at = 0.0
+    quiet = [100.0 + 0.001 * (i % 3) for i in range(600)]
+    now = _feed(w, "hl", "BTC", quiet + [100.0 - 0.034 * k for k in range(1, 31)])  # -1% in 30 s
+    fast = [e for e in w.events(now) if e["kind"] == "fast_move"]
+    assert fast and fast[0]["act"] is cut and fast[0]["stop_distance_pct"] == pytest.approx(stop, abs=1.1)
+    w.decide(now)
+    assert ("BTC" not in broker.account().positions) is cut
+
+
 def test_watcher_closes_when_checked_every_second_as_in_production(stack, monkeypatch):
     """The move builds through 0.3% (log only) before it reaches 0.7%: the small reading must not mute the close."""
     import threading
@@ -1261,6 +1289,7 @@ def test_watcher_closes_when_checked_every_second_as_in_production(stack, monkey
     from hyperbot.watcher import MarketWatcher
 
     s, data, broker, ex = stack
+    s.watch_act_max_stop_pct = 0.0  # the original rule: every trend trade, whatever its stop
     s.watch_min_stake_pct = 0.0
     monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
     monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))

@@ -178,6 +178,9 @@ class Settings:
     watch_act_hours: float = 4.0  # how long that side stays shut afterwards
     watch_act_max_per_day: int = 12  # most such closes per UTC day, all coins together (room for a market-wide crash)
     watch_act_max_per_coin: int = 2  # most such closes per coin per UTC day (stops a bad feed on one coin from looping)
+    # Only positions whose own stop is at most this far from the price are cut on a fast move (0 = all). A trend leg
+    # with a 5% stop is sized to ride through a 0.7% wobble: cutting it there replaces the strategy's exit.
+    watch_act_max_stop_pct: float = 2.0
     # Pacing: the least time between two reviews the watcher starts. Winners and running sprints are time-critical
     # and use the short gap; everything else (flow, squeezes, copy signals) the long one. What the code itself did
     # (a cut or a close) is always reported at once.
@@ -340,6 +343,7 @@ def load_settings(env_file: str | None = None) -> Settings:
         watch_act_hours=min(max(_float("HL_WATCH_ACT_HOURS", d.watch_act_hours), 0.0), 48.0),
         watch_act_max_per_day=int(max(_float("HL_WATCH_ACT_MAX_PER_DAY", d.watch_act_max_per_day), 0)),
         watch_act_max_per_coin=int(max(_float("HL_WATCH_ACT_MAX_PER_COIN", d.watch_act_max_per_coin), 0)),
+        watch_act_max_stop_pct=max(_float("HL_WATCH_ACT_MAX_STOP_PCT", d.watch_act_max_stop_pct), 0.0),
         watch_review_gap_min=min(max(_float("HL_WATCH_REVIEW_GAP_MIN", d.watch_review_gap_min), 0.0), 240.0),
         watch_review_gap_fast_min=min(max(_float("HL_WATCH_REVIEW_GAP_FAST_MIN", d.watch_review_gap_fast_min), 0.0), 240.0),
         research_days=_float("HL_RESEARCH_DAYS", d.research_days),

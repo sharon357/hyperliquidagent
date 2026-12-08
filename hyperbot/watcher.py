@@ -406,6 +406,15 @@ class MarketWatcher:
         self._trend[coin] = (time.time(), side)
         return side
 
+    def _stop_distance_pct(self, coin: str, pos) -> float | None:
+        """How far the position's exchange stop is from the current price, in percent (None if it has none)."""
+        try:
+            stop = float(self.pilot.executor.broker.get_protection(coin).get("stop_px") or 0)
+        except Exception:
+            return None
+        mark = float(getattr(pos, "mark_px", 0) or 0)
+        return abs(mark / stop - 1) * 100 if stop > 0 and mark > 0 else None
+
     def events(self, now: float | None = None) -> list[dict]:
         """What is happening to the open positions right now, each with the money at stake."""
         now = now or time.time()
@@ -434,11 +443,16 @@ class MarketWatcher:
                 trend = self.trend_side(coin) == side
                 # Every venue that is streaming has to show most of the move, so one bad print cannot close a position.
                 confirmed = all(a >= 0.6 * act_at for a in seen.values())
+                act = bool(trend and confirmed and has_history and against >= act_at)
+                stop_pct = self._stop_distance_pct(coin, pos) if act else None
+                if act and self.s.watch_act_max_stop_pct > 0 and (stop_pct is None or stop_pct > self.s.watch_act_max_stop_pct):
+                    act = False  # a wide-stop trend leg rides on its own stop; the move is still reported
                 out.append({
                     "kind": "fast_move", "coin": coin, "venue": {"bn": "Binance", "hl": "Hyperliquid"}[venue],
                     "move_pct": round(against * 100, 3), "usual_pct": round(usual * 100, 3), "window_s": w,
                     "position_usd": round(pos.notional, 2), "at_stake_usd": round(notional * against * ACT_PROBABILITY, 2),
-                    "trend_position": trend, "confirmed_on": sorted(seen), "act": bool(trend and confirmed and has_history and against >= act_at),
+                    "trend_position": trend, "confirmed_on": sorted(seen), "act": act,
+                    "stop_distance_pct": round(stop_pct, 2) if stop_pct is not None else None,
                     "what": f"{coin} moved {against * 100:.2f}% against the {'long' if side > 0 else 'short'} in {w:.0f}s on "
                             f"{'Binance' if venue == 'bn' else 'Hyperliquid'} (usual {usual * 100:.2f}%)",
                 })
