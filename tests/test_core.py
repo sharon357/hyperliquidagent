@@ -2086,6 +2086,27 @@ def test_scorecard_rows_carry_coin_momentum(monkeypatch):
     assert rows[0]["coin_daily_vol_pct"] > 0
 
 
+def test_research_backtests_carry_the_live_stop_and_trail(monkeypatch, tmp_path):
+    from hyperbot import auto
+
+    s = Settings(state_dir=tmp_path, data_dir=tmp_path, reports_dir=tmp_path, default_trail_mult=2.0, max_stop_loss_pct=10)
+    cfg = auto.live_exits(s, BacktestConfig(), atr_pct=1.5)
+    assert cfg.stop_loss_pct == pytest.approx(4.5)  # 3 x ATR, as the playbook would set it
+    assert cfg.trail_pct == pytest.approx(9.0) and cfg.breakeven_at_pct == pytest.approx(9.0)  # 2 x the stop
+    assert auto.live_exits(None, BacktestConfig(), 1.5).stop_loss_pct is None  # no settings: as before
+    s.default_trail_mult = 0.0
+    assert auto.live_exits(s, BacktestConfig(), 1.5).trail_pct is None
+    s.max_trail_pct = 3.0  # the owner's trailing cap applies in research too
+    assert auto.live_exits(s, BacktestConfig(), 1.5).trail_pct == pytest.approx(3.0)
+
+    seen = []
+    real = auto.grid_search
+    monkeypatch.setattr(auto, "tradable_strategies", lambda: ["ema_cross"])
+    monkeypatch.setattr(auto, "grid_search", lambda df, name, cfg, **kw: seen.append(cfg) or real(df, name, cfg, **kw))
+    rows = auto.score_frame(make_df(n=1200), "X", "1h", BacktestConfig(), log=lambda m: None, settings=s)
+    assert rows and seen and seen[0].stop_loss_pct and seen[0].stop_loss_pct > 0
+
+
 def test_deposits_do_not_distort_daily_loss_or_drawdown(tmp_path):
     s = Settings(state_dir=tmp_path, coins=["BTC"], max_daily_loss_pct=10, max_drawdown_pct=30)
     rm = RiskManager(s)

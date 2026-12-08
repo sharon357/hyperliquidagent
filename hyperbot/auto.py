@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import threading
 import json
 import re
@@ -64,11 +65,37 @@ def _age_seconds(iso: str) -> float:
 
 
 # ------------------------------------------------------------------ research
-def score_frame(df, coin: str, interval: str, cfg: BacktestConfig, log: Callable[[str], None] = print, only: tuple | None = None) -> list[dict]:
-    """Scorecard rows for every strategy on one coin/timeframe history."""
+def live_exits(settings: Settings | None, cfg: BacktestConfig, atr_pct: float | None) -> BacktestConfig:
+    """The backtest settings with the exits live trading puts on an allocation by default: the stop the playbook
+    gives it (three times ATR, inside the owner's limits) and the account's default trail and break-even.
+
+    Research used to score every strategy with no stop at all and then trade it with one, so a rule that only
+    worked by sitting through deep pullbacks could top the scorecard and then be stopped out live."""
+    if settings is None:
+        return cfg
+    stop = _default_stop(settings, atr_pct)
+    trail = stop * settings.default_trail_mult if settings.default_trail_mult > 0 else None
+    if settings.max_trail_pct > 0:
+        trail = min(trail, settings.max_trail_pct) if trail else settings.max_trail_pct
+    return dataclasses.replace(cfg, stop_loss_pct=stop, trail_pct=trail, breakeven_at_pct=trail)
+
+
+def score_frame(
+    df,
+    coin: str,
+    interval: str,
+    cfg: BacktestConfig,
+    log: Callable[[str], None] = print,
+    only: tuple | None = None,
+    settings: Settings | None = None,
+) -> list[dict]:
+    """Scorecard rows for every strategy on one coin/timeframe history.
+
+    With `settings`, every backtest carries the stop and trail live trading would give the allocation."""
     rows = []
     close = df["close"]
     atr_pct = float(ind.atr(df).iloc[-1] / close.iloc[-1] * 100)
+    cfg = live_exits(settings, cfg, atr_pct)
     per_day = max(int(86_400_000 / interval_ms(interval)), 1)
 
     def back(days: int):
@@ -199,7 +226,7 @@ def build_scorecard(settings: Settings, log: Callable[[str], None] = print) -> d
             except Exception as e:
                 log(f"research: no data for {coin} {interval}: {e}")
                 continue
-            rows.extend(score_frame(df, coin, interval, cfg, log, DAY_STRATEGIES if interval in settings.day_intervals else None))
+            rows.extend(score_frame(df, coin, interval, cfg, log, DAY_STRATEGIES if interval in settings.day_intervals else None, settings))
             log(f"research: {coin} {interval} done ({len(df)} bars)")
     returns: dict = {}
     finalize_rows(rows, returns)
@@ -209,7 +236,7 @@ def build_scorecard(settings: Settings, log: Callable[[str], None] = print) -> d
         "candidates_tested": len(rows),
         "generated": utc_now().isoformat(timespec="seconds"),
         "days": settings.research_days,
-        "costs": "taker fee, slippage and funding included; 1x leverage",
+        "costs": "taker fee, slippage and funding included; 1x leverage; each backtest carries the default live stop (3x ATR) and trail",
         "rows": rows,
     }
     _write(Path(settings.state_dir) / "research.json", card)
@@ -1543,7 +1570,7 @@ class PortfolioAgent(TradingAgent):
         for interval in self.s.research_intervals:
             try:
                 df = load_history(coin, interval, self.s.research_days, self.s.data_dir)
-                rows.extend(score_frame(df, coin, interval, cfg, problems.append, DAY_STRATEGIES if interval in self.s.day_intervals else None))
+                rows.extend(score_frame(df, coin, interval, cfg, problems.append, DAY_STRATEGIES if interval in self.s.day_intervals else None, self.s))
             except Exception as e:
                 problems.append(f"{interval}: {e}")
         if not rows:

@@ -19,7 +19,7 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
-from .auto import _default_stop, _read, _write, finalize_rows, rule_based_allocations, score_frame
+from .auto import _read, _write, finalize_rows, live_exits, rule_based_allocations, score_frame
 from .backtest import BacktestConfig, compute_metrics, run_backtest
 from .config import Settings
 from .data import interval_ms, load_history
@@ -141,7 +141,7 @@ def replay(
         for coin, f in frames.items():
             hist = f[(f.index >= a - lookback) & (f.index < a)]
             if len(hist) >= 250:
-                rows.extend(score_frame(hist, coin, interval, base, log=lambda m: None))
+                rows.extend(score_frame(hist, coin, interval, base, log=lambda m: None, settings=settings))
         period_returns: dict = {}
         finalize_rows(rows, period_returns)
         index = {(r["coin"], r["strategy"]): r for r in rows}
@@ -156,7 +156,7 @@ def replay(
             adv, dvol = _liquidity(hist)
             sleeve = equity * al["weight"]
             imp = sqrt_impact_bps(sleeve, adv, dvol) * settings.sim_impact
-            cfg = replace(base, slippage_bps=base.slippage_bps + imp, stop_loss_pct=_default_stop(settings, row["atr_pct"]))
+            cfg = live_exits(settings, replace(base, slippage_bps=base.slippage_bps + imp), row["atr_pct"])
             res = run_backtest(f[f.index < b], get_strategy(al["strategy"], **row["live_params"]), cfg, trade_from=a)
             r = res.equity.pct_change()
             r.iloc[0] = res.equity.iloc[0] / unit - 1.0
