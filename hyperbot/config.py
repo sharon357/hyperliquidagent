@@ -78,6 +78,10 @@ class Settings:
     # and stop reviewing until the owner resumes (0 = off). Trading PnL, so deposits and withdrawals never trigger it.
     bank_and_stop_at_pnl_usd: float = 0.0
     require_stop: bool = True  # every position must carry a stop-loss
+    # Owner's cap on what one coin's position may lose if its stop is hit, in % of equity, fees and slippage
+    # included (0 = off). Positions are shrunk to fit: size = equity x cap / (stop distance + round-trip cost).
+    # Not adjustable by the AI manager.
+    max_risk_per_trade_pct: float = 0.0
     bank_fraction: float = 0.5  # share of every position closed when the profit target is hit (1 = close everything)
     day_intervals: list[str] = field(default_factory=list)  # candle sizes that make up the day-trading sleeve, e.g. ['15m']
     day_target_pct: float = 0.0  # the day sleeve stops for the day once it has made this many percent of the account (0 = no target)
@@ -254,6 +258,7 @@ def load_settings(env_file: str | None = None) -> Settings:
         flip_lock_hours=min(max(_float("HL_FLIP_LOCK_HOURS", d.flip_lock_hours), 0.0), 48.0),
         bank_and_stop_at_pnl_usd=_float("HL_BANK_AND_STOP_AT_PNL_USD", d.bank_and_stop_at_pnl_usd),
         require_stop=_bool("HL_REQUIRE_STOP", d.require_stop),
+        max_risk_per_trade_pct=min(max(_float("HL_MAX_RISK_PER_TRADE_PCT", d.max_risk_per_trade_pct), 0.0), 100.0),
         default_trail_mult=_float("HL_DEFAULT_TRAIL_MULT", d.default_trail_mult),
         max_trail_pct=_float("HL_MAX_TRAIL_PCT", d.max_trail_pct),
         review_move_pct=_float("HL_REVIEW_MOVE_PCT", d.review_move_pct),

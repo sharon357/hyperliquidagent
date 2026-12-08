@@ -333,6 +333,38 @@ def test_risk_limits_clamp_and_reject(stack):
     assert acct.gross_exposure <= s.max_leverage * acct.equity + 1
 
 
+def test_per_trade_loss_cap_sizes_from_the_stop(stack):
+    s, data, broker, ex = stack
+    s.max_risk_per_trade_pct = 1.0
+    r = ex.set_target("BTC", 10_000, stop_loss_pct=2)  # 1% of $10k at a 2% stop = $5,000
+    assert r["approved_target_usd"] == pytest.approx(5_000)
+    data.prices["BTC"] = 98.0  # stopped out
+    assert broker.account().equity == pytest.approx(10_000 - 100)  # lost exactly 1%
+    r = ex.set_target("ETH", 10_000, stop_loss_pct=0.5)  # a tighter stop buys a bigger position, still capped per coin
+    assert r["approved_target_usd"] == pytest.approx(min(9_900 * 1.0 / 0.5, 9_900), rel=1e-3)
+
+
+def test_per_trade_loss_cap_never_trims_an_existing_position(stack):
+    s, data, broker, ex = stack
+    ex.set_target("BTC", 5_000, stop_loss_pct=2)
+    s.max_risk_per_trade_pct = 0.5  # owner tightens the cap: the open position is held, not cut
+    r = ex.set_target("BTC", 8_000, stop_loss_pct=2)
+    assert r["approved_target_usd"] == pytest.approx(5_000)
+    assert broker.account().positions["BTC"].notional == pytest.approx(5_000)
+    assert ex.set_target("BTC", 0)["status"] == "executed"  # exits are always allowed
+
+
+def test_per_trade_loss_cap_counts_fees_and_is_off_by_default(tmp_path):
+    s = Settings(state_dir=tmp_path, coins=["BTC"], taker_fee=0.00045, slippage_bps=2.0)
+    rm = RiskManager(s)
+    acct = AccountState(1000, 1000, 0, {})
+    assert rm.check("BTC", 1000, acct, stop_pct=1).target_usd == pytest.approx(1000)  # off: unchanged
+    s.max_risk_per_trade_pct = 1.0
+    cap = 1000 * 1.0 / (1 + 0.13)  # 1% stop + 0.13% round trip
+    assert rm.check("BTC", 1000, acct, stop_pct=1).target_usd == pytest.approx(cap, rel=1e-6)
+    assert rm.check("BTC", 1000, acct, stop_pct=None).target_usd == pytest.approx(1000 / (s.max_stop_loss_pct + 0.13), rel=1e-6)
+
+
 def test_daily_loss_limit_blocks_new_risk_but_allows_exit(stack):
     s, data, broker, ex = stack
     ex.set_target("BTC", 10_000, stop_loss_pct=10)
