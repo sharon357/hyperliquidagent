@@ -322,6 +322,14 @@ class RiskManager:
             "max_trades_per_day": s.max_trades_per_day,
             "min_order_usd": s.min_order_usd,
             "max_stop_loss_pct": s.max_stop_loss_pct,
+            "max_loss_per_trade_pct_of_equity": (
+                f"{s.max_risk_per_trade_pct:g}% (owner-fixed): each coin's position is shrunk so hitting its stop, with fees, "
+                f"loses at most this; a {s.default_stop_loss_pct:g}% stop allows about "
+                f"{s.max_risk_per_trade_pct / (s.default_stop_loss_pct + 2 * (s.taker_fee + s.slippage_bps / 1e4) * 100):.2f}x equity, "
+                "so a tighter stop buys a bigger position"
+                if s.max_risk_per_trade_pct > 0
+                else "none"
+            ),
             "stop_loss_required": s.require_stop,
             "default_trailing": (
                 f"trail and break-even at {s.default_trail_mult:g}x the stop distance unless a trade sets its own"
@@ -370,8 +378,22 @@ class RiskManager:
             "autopilot_exposure_multiplier": s.exposure_multiplier,
         }
 
-    def check(self, coin: str, target_usd: float, account: AccountState) -> RiskDecision:
-        """Approve, shrink or reject a requested position (signed USD notional)."""
+    def risk_cap_usd(self, equity: float, stop_pct: float | None) -> float | None:
+        """Largest notional whose stop-out loses at most `max_risk_per_trade_pct` of equity (None = no cap).
+
+        The loss at the stop is the stop distance plus a round trip of fees and slippage. A position with no
+        stop is treated as if its stop were at the widest one allowed."""
+        s = self.s
+        if s.max_risk_per_trade_pct <= 0 or equity <= 0:
+            return None
+        stop = stop_pct if stop_pct and stop_pct > 0 else s.max_stop_loss_pct
+        round_trip = 2 * (s.taker_fee + s.slippage_bps / 1e4) * 100
+        return equity * s.max_risk_per_trade_pct / (stop + round_trip)
+
+    def check(self, coin: str, target_usd: float, account: AccountState, stop_pct: float | None = None) -> RiskDecision:
+        """Approve, shrink or reject a requested position (signed USD notional).
+
+        `stop_pct` is the stop distance the position will carry, used for the per-trade loss cap."""
         s = self.s
         notes: list[str] = []
         equity = account.equity
@@ -399,6 +421,16 @@ class RiskManager:
         if size > per_coin_cap:
             notes.append(f"clamped to the per-coin cap of ${per_coin_cap:,.0f}")
             size = per_coin_cap
+        risk_cap = self.risk_cap_usd(equity, stop_pct)
+        if risk_cap is not None and size > risk_cap:
+            notes.append(
+                f"clamped to ${risk_cap:,.0f} so a stop-out at {stop_pct or s.max_stop_loss_pct:g}% loses at most "
+                f"{s.max_risk_per_trade_pct:g}% of equity"
+            )
+            size = risk_cap
+            if size <= abs(cur) and (target_usd > 0) == (cur > 0) and cur != 0:
+                # Already at or above the cap on this side: hold, never force a trim through an "increase".
+                return RiskDecision(True, cur, notes)
         other = account.gross_exposure - abs(cur)
         gross_cap = equity * s.max_leverage - other
         if size > gross_cap:
@@ -407,6 +439,13 @@ class RiskManager:
         if size < s.min_order_usd:
             return RiskDecision(False, cur, notes + ["nothing left to trade after applying limits"])
         return RiskDecision(True, sign * size, notes)
+
+
+def mid_for_cap(broker: Broker, coin: str) -> float | None:
+    try:
+        return float(broker.mids().get(coin) or 0) or None
+    except Exception:
+        return None
 
 
 class Executor:
@@ -498,7 +537,10 @@ class Executor:
                 stop_loss_pct = s.max_stop_loss_pct
                 result["note_stop"] = f"stop clamped to the maximum {stop_loss_pct}%"
 
-        decision = self.risk.check(coin, target_usd, acct)
+        effective_stop = stop_loss_pct
+        if keep_levels is not None and keep_levels.get("stop_px") and mid_for_cap(self.broker, coin):
+            effective_stop = abs(mid_for_cap(self.broker, coin) / keep_levels["stop_px"] - 1) * 100
+        decision = self.risk.check(coin, target_usd, acct, effective_stop)
         result["risk_notes"] = decision.notes
         if not decision.approved:
             result.update(status="rejected")

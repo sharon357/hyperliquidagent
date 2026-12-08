@@ -78,6 +78,10 @@ class Settings:
     # and stop reviewing until the owner resumes (0 = off). Trading PnL, so deposits and withdrawals never trigger it.
     bank_and_stop_at_pnl_usd: float = 0.0
     require_stop: bool = True  # every position must carry a stop-loss
+    # Owner's cap on what one coin's position may lose if its stop is hit, in % of equity, fees and slippage
+    # included (0 = off). Positions are shrunk to fit: size = equity x cap / (stop distance + round-trip cost).
+    # Not adjustable by the AI manager.
+    max_risk_per_trade_pct: float = 0.0
     bank_fraction: float = 0.5  # share of every position closed when the profit target is hit (1 = close everything)
     day_intervals: list[str] = field(default_factory=list)  # candle sizes that make up the day-trading sleeve, e.g. ['15m']
     day_target_pct: float = 0.0  # the day sleeve stops for the day once it has made this many percent of the account (0 = no target)
@@ -116,6 +120,9 @@ class Settings:
     kill_switch: bool = True  # switch off a strategy whose live trades keep losing (HL_KILL_SWITCH)
     # Copy-trade scout: watch consistently winning wallets and hand their fresh openings to the manager.
     copy: bool = True
+    # Score only: watch the winning wallets and score every signal in the ledger, but never wake the manager or trade
+    # a copy leg. Lets the ledger keep measuring whether copying would pay, at no AI cost (HL_COPY_SCORE_ONLY).
+    copy_score_only: bool = False
     copy_leaders: int = 20  # consistent winners watched
     copy_hot_leaders: int = 15  # plus wallets winning big today, whatever their record (day traders on a run)
     copy_hot_min_day_roi: float = 0.02  # +2% today or more...
@@ -174,6 +181,9 @@ class Settings:
     watch_act_hours: float = 4.0  # how long that side stays shut afterwards
     watch_act_max_per_day: int = 12  # most such closes per UTC day, all coins together (room for a market-wide crash)
     watch_act_max_per_coin: int = 2  # most such closes per coin per UTC day (stops a bad feed on one coin from looping)
+    # Only positions whose own stop is at most this far from the price are cut on a fast move (0 = all). A trend leg
+    # with a 5% stop is sized to ride through a 0.7% wobble: cutting it there replaces the strategy's exit.
+    watch_act_max_stop_pct: float = 2.0
     # Pacing: the least time between two reviews the watcher starts. Winners and running sprints are time-critical
     # and use the short gap; everything else (flow, squeezes, copy signals) the long one. What the code itself did
     # (a cut or a close) is always reported at once.
@@ -254,6 +264,7 @@ def load_settings(env_file: str | None = None) -> Settings:
         flip_lock_hours=min(max(_float("HL_FLIP_LOCK_HOURS", d.flip_lock_hours), 0.0), 48.0),
         bank_and_stop_at_pnl_usd=_float("HL_BANK_AND_STOP_AT_PNL_USD", d.bank_and_stop_at_pnl_usd),
         require_stop=_bool("HL_REQUIRE_STOP", d.require_stop),
+        max_risk_per_trade_pct=min(max(_float("HL_MAX_RISK_PER_TRADE_PCT", d.max_risk_per_trade_pct), 0.0), 100.0),
         default_trail_mult=_float("HL_DEFAULT_TRAIL_MULT", d.default_trail_mult),
         max_trail_pct=_float("HL_MAX_TRAIL_PCT", d.max_trail_pct),
         review_move_pct=_float("HL_REVIEW_MOVE_PCT", d.review_move_pct),
@@ -283,6 +294,7 @@ def load_settings(env_file: str | None = None) -> Settings:
         bank_daily_reset=_bool("HL_BANK_DAILY_RESET", d.bank_daily_reset),
         kill_switch=_bool("HL_KILL_SWITCH", d.kill_switch),
         copy=_bool("HL_COPY", d.copy),
+        copy_score_only=_bool("HL_COPY_SCORE_ONLY", d.copy_score_only),
         copy_leaders=min(max(_int("HL_COPY_LEADERS", d.copy_leaders), 0), 100),
         copy_hot_leaders=min(max(_int("HL_COPY_HOT_LEADERS", d.copy_hot_leaders), 0), 100),
         copy_hot_min_day_roi=_float("HL_COPY_HOT_MIN_DAY_ROI", d.copy_hot_min_day_roi),
@@ -335,6 +347,7 @@ def load_settings(env_file: str | None = None) -> Settings:
         watch_act_hours=min(max(_float("HL_WATCH_ACT_HOURS", d.watch_act_hours), 0.0), 48.0),
         watch_act_max_per_day=int(max(_float("HL_WATCH_ACT_MAX_PER_DAY", d.watch_act_max_per_day), 0)),
         watch_act_max_per_coin=int(max(_float("HL_WATCH_ACT_MAX_PER_COIN", d.watch_act_max_per_coin), 0)),
+        watch_act_max_stop_pct=max(_float("HL_WATCH_ACT_MAX_STOP_PCT", d.watch_act_max_stop_pct), 0.0),
         watch_review_gap_min=min(max(_float("HL_WATCH_REVIEW_GAP_MIN", d.watch_review_gap_min), 0.0), 240.0),
         watch_review_gap_fast_min=min(max(_float("HL_WATCH_REVIEW_GAP_FAST_MIN", d.watch_review_gap_fast_min), 0.0), 240.0),
         research_days=_float("HL_RESEARCH_DAYS", d.research_days),

@@ -333,6 +333,38 @@ def test_risk_limits_clamp_and_reject(stack):
     assert acct.gross_exposure <= s.max_leverage * acct.equity + 1
 
 
+def test_per_trade_loss_cap_sizes_from_the_stop(stack):
+    s, data, broker, ex = stack
+    s.max_risk_per_trade_pct = 1.0
+    r = ex.set_target("BTC", 10_000, stop_loss_pct=2)  # 1% of $10k at a 2% stop = $5,000
+    assert r["approved_target_usd"] == pytest.approx(5_000)
+    data.prices["BTC"] = 98.0  # stopped out
+    assert broker.account().equity == pytest.approx(10_000 - 100)  # lost exactly 1%
+    r = ex.set_target("ETH", 10_000, stop_loss_pct=0.5)  # a tighter stop buys a bigger position, still capped per coin
+    assert r["approved_target_usd"] == pytest.approx(min(9_900 * 1.0 / 0.5, 9_900), rel=1e-3)
+
+
+def test_per_trade_loss_cap_never_trims_an_existing_position(stack):
+    s, data, broker, ex = stack
+    ex.set_target("BTC", 5_000, stop_loss_pct=2)
+    s.max_risk_per_trade_pct = 0.5  # owner tightens the cap: the open position is held, not cut
+    r = ex.set_target("BTC", 8_000, stop_loss_pct=2)
+    assert r["approved_target_usd"] == pytest.approx(5_000)
+    assert broker.account().positions["BTC"].notional == pytest.approx(5_000)
+    assert ex.set_target("BTC", 0)["status"] == "executed"  # exits are always allowed
+
+
+def test_per_trade_loss_cap_counts_fees_and_is_off_by_default(tmp_path):
+    s = Settings(state_dir=tmp_path, coins=["BTC"], taker_fee=0.00045, slippage_bps=2.0)
+    rm = RiskManager(s)
+    acct = AccountState(1000, 1000, 0, {})
+    assert rm.check("BTC", 1000, acct, stop_pct=1).target_usd == pytest.approx(1000)  # off: unchanged
+    s.max_risk_per_trade_pct = 1.0
+    cap = 1000 * 1.0 / (1 + 0.13)  # 1% stop + 0.13% round trip
+    assert rm.check("BTC", 1000, acct, stop_pct=1).target_usd == pytest.approx(cap, rel=1e-6)
+    assert rm.check("BTC", 1000, acct, stop_pct=None).target_usd == pytest.approx(1000 / (s.max_stop_loss_pct + 0.13), rel=1e-6)
+
+
 def test_daily_loss_limit_blocks_new_risk_but_allows_exit(stack):
     s, data, broker, ex = stack
     ex.set_target("BTC", 10_000, stop_loss_pct=10)
@@ -1197,6 +1229,7 @@ def test_watcher_closes_a_trend_trade_on_a_big_fast_move_and_tells_the_manager(s
     from hyperbot.watcher import MarketWatcher
 
     s, data, broker, ex = stack
+    s.watch_act_max_stop_pct = 0.0  # the original rule: every trend trade, whatever its stop
     monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
     monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))  # the strategy still says long
     assert ex.set_target("BTC", 2000.0, stop_loss_pct=5.0, source="test")["status"] == "executed"
@@ -1220,6 +1253,33 @@ def test_watcher_closes_a_trend_trade_on_a_big_fast_move_and_tells_the_manager(s
     assert "BTC" not in broker.account().positions and runner.review_requested is None
 
 
+@pytest.mark.parametrize("stop, cut", [(5.0, False), (1.5, True)])
+def test_watcher_leaves_wide_stop_trend_legs_to_their_stops(stack, monkeypatch, stop, cut):
+    import threading
+    import types
+
+    from hyperbot import auto
+    from hyperbot.watcher import MarketWatcher
+
+    s, data, broker, ex = stack
+    s.watch_act_max_stop_pct = 2.0
+    monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
+    monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
+    assert ex.set_target("BTC", 2000.0, stop_loss_pct=stop, source="test")["status"] == "executed"
+    runner = auto.PortfolioRunner(s, ex)
+    runner.state["applied"]["BTC"] = 1
+    pilot = types.SimpleNamespace(lock=threading.Lock(), executor=ex, runner=runner)
+    w = MarketWatcher(s, pilot, log=lambda m: None, binance=False)
+    w.trend_side = lambda coin: 1
+    w._positions_at = 0.0
+    quiet = [100.0 + 0.001 * (i % 3) for i in range(600)]
+    now = _feed(w, "hl", "BTC", quiet + [100.0 - 0.034 * k for k in range(1, 31)])  # -1% in 30 s
+    fast = [e for e in w.events(now) if e["kind"] == "fast_move"]
+    assert fast and fast[0]["act"] is cut and fast[0]["stop_distance_pct"] == pytest.approx(stop, abs=1.1)
+    w.decide(now)
+    assert ("BTC" not in broker.account().positions) is cut
+
+
 def test_watcher_closes_when_checked_every_second_as_in_production(stack, monkeypatch):
     """The move builds through 0.3% (log only) before it reaches 0.7%: the small reading must not mute the close."""
     import threading
@@ -1229,6 +1289,7 @@ def test_watcher_closes_when_checked_every_second_as_in_production(stack, monkey
     from hyperbot.watcher import MarketWatcher
 
     s, data, broker, ex = stack
+    s.watch_act_max_stop_pct = 0.0  # the original rule: every trend trade, whatever its stop
     s.watch_min_stake_pct = 0.0
     monkeypatch.setattr(auto, "load_history", lambda *a, **k: make_df(n=50))
     monkeypatch.setattr(auto, "get_strategy", lambda name, **p: Fixed(1.0))
@@ -2054,6 +2115,27 @@ def test_scorecard_rows_carry_coin_momentum(monkeypatch):
     assert rows[0]["coin_daily_vol_pct"] > 0
 
 
+def test_research_backtests_carry_the_live_stop_and_trail(monkeypatch, tmp_path):
+    from hyperbot import auto
+
+    s = Settings(state_dir=tmp_path, data_dir=tmp_path, reports_dir=tmp_path, default_trail_mult=2.0, max_stop_loss_pct=10)
+    cfg = auto.live_exits(s, BacktestConfig(), atr_pct=1.5)
+    assert cfg.stop_loss_pct == pytest.approx(4.5)  # 3 x ATR, as the playbook would set it
+    assert cfg.trail_pct == pytest.approx(9.0) and cfg.breakeven_at_pct == pytest.approx(9.0)  # 2 x the stop
+    assert auto.live_exits(None, BacktestConfig(), 1.5).stop_loss_pct is None  # no settings: as before
+    s.default_trail_mult = 0.0
+    assert auto.live_exits(s, BacktestConfig(), 1.5).trail_pct is None
+    s.max_trail_pct = 3.0  # the owner's trailing cap applies in research too
+    assert auto.live_exits(s, BacktestConfig(), 1.5).trail_pct == pytest.approx(3.0)
+
+    seen = []
+    real = auto.grid_search
+    monkeypatch.setattr(auto, "tradable_strategies", lambda: ["ema_cross"])
+    monkeypatch.setattr(auto, "grid_search", lambda df, name, cfg, **kw: seen.append(cfg) or real(df, name, cfg, **kw))
+    rows = auto.score_frame(make_df(n=1200), "X", "1h", BacktestConfig(), log=lambda m: None, settings=s)
+    assert rows and seen and seen[0].stop_loss_pct and seen[0].stop_loss_pct > 0
+
+
 def test_deposits_do_not_distort_daily_loss_or_drawdown(tmp_path):
     s = Settings(state_dir=tmp_path, coins=["BTC"], max_daily_loss_pct=10, max_drawdown_pct=30)
     rm = RiskManager(s)
@@ -2795,6 +2877,37 @@ def test_a_finished_copy_leg_is_not_re_armed_by_an_unrelated_rewrite(stack, monk
     assert runner.state["copy_legs"][f"{wallet}|BTC|1"]["done"]  # still finished
     agent.tool_set_playbook({"allocations": [], "risk_scale": 1.0, "rationale": "drop it"})
     assert f"{wallet}|BTC|1" not in runner.state["copy_legs"]  # dropped: forgotten, may be written again
+
+
+def test_copy_score_only_keeps_the_ledger_but_never_wakes_or_trades(tmp_path, stack):
+    from hyperbot import auto
+    from hyperbot.copytrade import ledger_line
+
+    scout, hl, w = _scout(tmp_path)
+    scout.s.copy_score_only = True
+    t = 1_000_000.0
+    hl.accounts[w] = (100_000, {})
+    scout.poll(t)
+    hl.accounts[w] = (101_500, {"BTC": 200.0})  # a hot wallet opens a real position: a signal
+    new = scout.poll(t + 3660)
+    assert len(new) == 1 and scout.signals and scout.take_pending() == []  # in the ledger, not handed to anyone
+    hl.mids["BTC"] = 101.0
+    scout.poll(t + 3660 + 900)
+    assert "1 signal(s)" in ledger_line(scout.ledger()) and "15m: +0.900% avg net over 1, 100% won" in ledger_line(scout.ledger())
+
+    s, data, broker, ex = stack
+    s.copy_score_only = True
+    leg = {"coin": "BTC", "interval": "1h", "strategy": "copy_long", "weight": 0.2, "stop_loss_pct": 3, "copy_wallet": "0x" + "b" * 40}
+    pb, warnings = auto.make_playbook(s, None, [leg])
+    assert not pb["allocations"] and "score-only" in warnings[-1]
+    runner = auto.PortfolioRunner(s, ex)
+    runner.copy = types_ns(size=lambda wallet, coin, side: 5.0)  # the wallet holds the side
+    a = {"coin": "BTC", "interval": "1h", "strategy": "copy_long", "params": {"wallet": "0x" + "b" * 40}, "weight": 0.2, "stop_loss_pct": 3}
+    assert runner._copy_signal(a) == 0.0  # an old playbook's copy leg never holds a position either
+
+    wt, journal = _watcher(tmp_path, {}, copy_score_only=True, copy_roster_every_min=30)
+    wt.pilot.runner.copy = types_ns(take_pending=lambda: [{"id": "x"}], roster=lambda limit=8: [])
+    assert wt.copy_events(1_000_000.0) == []
 
 
 def test_watcher_wakes_the_manager_on_a_copy_signal_within_a_daily_cap(tmp_path):
