@@ -207,6 +207,7 @@ Eight rules were added from Quantpedia, Quant Memo, the awesome-systematic-tradi
 
 - **A move of `HL_WATCH_ACT_MOVE_PCT` (default 0.7%) against a trend trade within `HL_WATCH_WINDOW_S` (30 s), seen on every streaming venue:** the watcher closes the position itself, keeps that side shut for `HL_WATCH_ACT_HOURS` (4), and wakes the AI to say what it did. At most `HL_WATCH_ACT_MAX_PER_COIN` (2) such closes per coin and `HL_WATCH_ACT_MAX_PER_DAY` (12) in all per UTC day. It never opens or adds.
 - **The same move against a position that is not a trend trade, or a Binance liquidation burst against a position:** the AI is woken if the money at stake (size x move x a 50% chance it acts) is at least `HL_WATCH_VALUE_RATIO` (5) times the expected cost of a review, priced at DeepSeek's peak or off-peak rate.
+- **Only tight-stop positions are cut.** A position whose own stop is more than `HL_WATCH_ACT_MAX_STOP_PCT` (2%) from the price rides on that stop; the move is still reported. Set 0 for the original rule.
 - **Smaller moves** (from `HL_WATCH_MIN_MOVE_PCT`, 0.3%) are only journalled as `watcher` entries for the next review.
 - `HL_WATCH_BUDGET_USD` (3) caps what the watcher may spend on reviews per UTC day, as a guard against a bad feed. `HL_WATCH=no` turns the watcher off; `HL_WATCH_ACT=no` keeps it from closing anything.
 
@@ -276,6 +277,7 @@ Set in `.env`, enforced in `hyperbot/risk.py` for the agent, the strategy runner
 | `HL_MAX_DRAWDOWN_PCT` | 20 | Past this, trading halts until `hyperbot resume` |
 | `HL_MAX_TRADES_PER_DAY` | 20 | Cap on position-increasing trades |
 | `HL_DEFAULT_STOP_LOSS_PCT` / `HL_MAX_STOP_LOSS_PCT` | 3 / 10 | Every position gets a stop |
+| `HL_MAX_RISK_PER_TRADE_PCT` | 0 (off) | Most one coin's position may lose at its stop, fees included, as % of equity. Sizes shrink to fit; the AI cannot change it |
 | `HL_AI_SETS_LIMITS` | no | If yes, the AI manager may change these limits inside fixed outer bounds (leverage up to 20x) |
 
 Orders that reduce risk are always allowed. Requests above a cap are shrunk to fit.
