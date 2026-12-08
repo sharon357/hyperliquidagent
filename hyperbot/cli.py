@@ -806,10 +806,15 @@ def serve(
         from .watcher import MarketWatcher
 
         pilot.runner.watcher = MarketWatcher(s, pilot, wake, console.log).start()  # the manager reads its market pulse
-        if s.copy:
+        if s.copy or s.copy_score_only:
             from .copytrade import CopyScout
 
             pilot.runner.copy = CopyScout(s, pilot, console.log).start()  # copy-trade signals and their ledger
+    elif s.copy_score_only and not executor.dry_run:
+        from .copytrade import CopyScout
+
+        # No AI and no watcher: the scout still keeps its ledger, logged hourly, so copying can be judged for free.
+        pilot.runner.copy = CopyScout(s, pilot, console.log).start()
 
     def loop():
         while True:

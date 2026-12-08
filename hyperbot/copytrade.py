@@ -51,6 +51,16 @@ def _f(x, default=0.0) -> float:
         return default
 
 
+def ledger_line(ledger: dict) -> str:
+    """The ledger in one log line: signals seen and, per horizon, how copying them would have done after costs."""
+    parts = [f"{ledger.get('signals', 0)} signal(s)"]
+    for _, lab in HORIZONS:
+        h = ledger.get(lab)
+        if h:
+            parts.append(f"{lab}: {h['avg_net_pct']:+.3f}% avg net over {h['scored']}, {h['win_rate']:.0%} won")
+    return "; ".join(parts)
+
+
 def pick_leaders(rows: list[dict], s) -> list[dict]:
     """The wallets worth watching. Two pools, merged (pure function of the leaderboard rows, tested):
 
@@ -255,7 +265,8 @@ class CopyScout:
         with self.lock:
             self.signals.extend(new)
             self.signals = self.signals[-MAX_SIGNALS:]
-            self.pending.extend(new)
+            if not self.s.copy_score_only:
+                self.pending.extend(new)  # score-only: signals go in the ledger, never to the manager
             self._score(mids, now)
         return new
 
@@ -382,6 +393,9 @@ class CopyScout:
                 first = False
                 continue  # now refresh the list, without waiting a whole poll interval
             first = False
+            if self.s.copy_score_only and time.time() - getattr(self, "_ledger_logged", 0.0) >= 3600:
+                self._ledger_logged = time.time()
+                self.log("copy ledger (score only): " + ledger_line(self.ledger()))
             self.stop.wait(self.s.copy_poll_s)
 
     def start(self) -> "CopyScout":

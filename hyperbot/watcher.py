@@ -504,8 +504,8 @@ class MarketWatcher:
     def copy_events(self, now: float) -> list[dict]:
         """Fresh copy signals from the scout, as events that wake the manager (within a daily cap and the budget)."""
         scout = getattr(self.pilot.runner, "copy", None)
-        if scout is None:
-            return []
+        if scout is None or self.s.copy_score_only:
+            return []  # score-only: the ledger keeps counting, nothing wakes the manager
         day = utc_now().strftime("%Y-%m-%d")
         if self.copy_reviews.get("day") != day:
             self.copy_reviews = {"day": day, "count": 0}

@@ -120,6 +120,9 @@ class Settings:
     kill_switch: bool = True  # switch off a strategy whose live trades keep losing (HL_KILL_SWITCH)
     # Copy-trade scout: watch consistently winning wallets and hand their fresh openings to the manager.
     copy: bool = True
+    # Score only: watch the winning wallets and score every signal in the ledger, but never wake the manager or trade
+    # a copy leg. Lets the ledger keep measuring whether copying would pay, at no AI cost (HL_COPY_SCORE_ONLY).
+    copy_score_only: bool = False
     copy_leaders: int = 20  # consistent winners watched
     copy_hot_leaders: int = 15  # plus wallets winning big today, whatever their record (day traders on a run)
     copy_hot_min_day_roi: float = 0.02  # +2% today or more...
@@ -291,6 +294,7 @@ def load_settings(env_file: str | None = None) -> Settings:
         bank_daily_reset=_bool("HL_BANK_DAILY_RESET", d.bank_daily_reset),
         kill_switch=_bool("HL_KILL_SWITCH", d.kill_switch),
         copy=_bool("HL_COPY", d.copy),
+        copy_score_only=_bool("HL_COPY_SCORE_ONLY", d.copy_score_only),
         copy_leaders=min(max(_int("HL_COPY_LEADERS", d.copy_leaders), 0), 100),
         copy_hot_leaders=min(max(_int("HL_COPY_HOT_LEADERS", d.copy_hot_leaders), 0), 100),
         copy_hot_min_day_roi=_float("HL_COPY_HOT_MIN_DAY_ROI", d.copy_hot_min_day_roi),

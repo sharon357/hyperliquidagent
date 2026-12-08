@@ -310,6 +310,9 @@ def make_playbook(
         elif row["oos_sharpe"] <= 0:
             warnings.append(f"{label}: out-of-sample Sharpe is {row['oos_sharpe']} (it lost money on unseen data)")
         params = dict(row["live_params"]) if row else {}
+        if name in ("copy_long", "copy_short") and settings.copy_score_only:
+            warnings.append(f"dropped {label}: copy trading is in score-only mode (HL_COPY_SCORE_ONLY): the ledger is measured, nothing is copied")
+            continue
         if name in ("copy_long", "copy_short"):
             wallet = str(a.get("copy_wallet") or (a.get("params") or {}).get("wallet") or "").strip().lower()
             if not re.fullmatch(r"0x[0-9a-f]{40}", wallet):
@@ -539,6 +542,8 @@ class PortfolioRunner:
           after that the leg exits rather than follow a wallet it can no longer see. Before any reading at all it is
           unknown (None: the coin is held as it is).
         """
+        if self.s.copy_score_only:
+            return 0.0  # score-only mode: copy legs never hold a position
         side = 1 if a["strategy"] == "copy_long" else -1
         wallet = str((a.get("params") or {}).get("wallet") or "").lower()
         key = f"{wallet}|{a['coin']}|{side}"

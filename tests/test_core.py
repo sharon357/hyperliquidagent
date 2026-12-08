@@ -2879,6 +2879,37 @@ def test_a_finished_copy_leg_is_not_re_armed_by_an_unrelated_rewrite(stack, monk
     assert f"{wallet}|BTC|1" not in runner.state["copy_legs"]  # dropped: forgotten, may be written again
 
 
+def test_copy_score_only_keeps_the_ledger_but_never_wakes_or_trades(tmp_path, stack):
+    from hyperbot import auto
+    from hyperbot.copytrade import ledger_line
+
+    scout, hl, w = _scout(tmp_path)
+    scout.s.copy_score_only = True
+    t = 1_000_000.0
+    hl.accounts[w] = (100_000, {})
+    scout.poll(t)
+    hl.accounts[w] = (101_500, {"BTC": 200.0})  # a hot wallet opens a real position: a signal
+    new = scout.poll(t + 3660)
+    assert len(new) == 1 and scout.signals and scout.take_pending() == []  # in the ledger, not handed to anyone
+    hl.mids["BTC"] = 101.0
+    scout.poll(t + 3660 + 900)
+    assert "1 signal(s)" in ledger_line(scout.ledger()) and "15m: +0.900% avg net over 1, 100% won" in ledger_line(scout.ledger())
+
+    s, data, broker, ex = stack
+    s.copy_score_only = True
+    leg = {"coin": "BTC", "interval": "1h", "strategy": "copy_long", "weight": 0.2, "stop_loss_pct": 3, "copy_wallet": "0x" + "b" * 40}
+    pb, warnings = auto.make_playbook(s, None, [leg])
+    assert not pb["allocations"] and "score-only" in warnings[-1]
+    runner = auto.PortfolioRunner(s, ex)
+    runner.copy = types_ns(size=lambda wallet, coin, side: 5.0)  # the wallet holds the side
+    a = {"coin": "BTC", "interval": "1h", "strategy": "copy_long", "params": {"wallet": "0x" + "b" * 40}, "weight": 0.2, "stop_loss_pct": 3}
+    assert runner._copy_signal(a) == 0.0  # an old playbook's copy leg never holds a position either
+
+    wt, journal = _watcher(tmp_path, {}, copy_score_only=True, copy_roster_every_min=30)
+    wt.pilot.runner.copy = types_ns(take_pending=lambda: [{"id": "x"}], roster=lambda limit=8: [])
+    assert wt.copy_events(1_000_000.0) == []
+
+
 def test_watcher_wakes_the_manager_on_a_copy_signal_within_a_daily_cap(tmp_path):
     w, journal = _watcher(tmp_path, {}, copy_max_reviews_per_day=1, copy_roster_every_min=0)
     sig = {"id": "x", "wallet": "0x" + "a" * 40, "coin": "BTC", "side": "long", "px": 100.0, "their_usd": 20000, "their_leverage": 2.0,
